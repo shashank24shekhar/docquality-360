@@ -1152,6 +1152,23 @@ elif page == "Enrichment Centre":
             selected_docs = company_docs if period_choice == "All periods" else company_docs[company_docs["period"] == period_choice]
             st.write(f"**Internal documents available:** {len(selected_docs)}")
             st.caption("The V1 parser captures candidate financial values from text and retains evidence snippets. It does not yet perform OCR, robust table extraction or ground-truth accuracy scoring.")
+
+            with st.expander("＋ Add more company documents", expanded=False):
+                additional_files = st.file_uploader(
+                    "Upload additional PDFs for this company",
+                    type=["pdf"], accept_multiple_files=True, key="enrichment_additional_files",
+                    help="These files are added to the selected company's document collection and become available for enrichment.",
+                )
+                additional_batch_name = st.text_input(
+                    "Batch name (optional)", value=f"{company} enrichment additions",
+                    key="enrichment_additional_batch",
+                )
+                if st.button("Add documents to this company", key="enrichment_add_documents", disabled=not additional_files):
+                    batch_id, outcomes = make_batch(additional_files, company, additional_batch_name or f"{company} enrichment additions")
+                    added = sum(1 for _, result in outcomes if result.get("outcome") not in ("Error", "Duplicate", "Company mismatch"))
+                    st.success(f"Upload batch {batch_id} processed. {added} document(s) added or reviewed. The collection is refreshing.")
+                    st.rerun()
+
             if st.button("Enrich uploaded reports", type="primary", disabled=selected_docs.empty):
                 total_candidates=0
                 run_ids=[]
@@ -1225,6 +1242,23 @@ elif page == "Enrichment Centre":
             with db() as conn:
                 metric_rows=pd.read_sql_query("SELECT * FROM enrichment_metrics WHERE company=? ORDER BY id DESC",conn,params=(company,))
                 run_rows=pd.read_sql_query("SELECT * FROM enrichment_runs WHERE company=? ORDER BY created_at DESC",conn,params=(company,))
+            st.divider()
+            st.subheader("Recent enrichment sources")
+            st.caption("This history shows which uploaded documents and external URLs have been used for this company.")
+            if run_rows.empty:
+                st.info("No sources have been enriched yet.")
+            else:
+                recent_sources = run_rows[["source_type","source_name","source_url","status","metrics_found","created_at"]].copy()
+                recent_sources = recent_sources.rename(columns={
+                    "source_type":"Source type", "source_name":"Document / URL",
+                    "source_url":"External URL", "status":"Status",
+                    "metrics_found":"Metric candidates", "created_at":"Enriched at",
+                })
+                st.dataframe(recent_sources.head(20), use_container_width=True, hide_index=True)
+                for _, source_row in recent_sources.head(10).iterrows():
+                    if pd.notna(source_row["External URL"]) and str(source_row["External URL"]).strip():
+                        st.markdown(f"- [{source_row['Document / URL']}]({source_row['External URL']}) · {source_row['Status']} · {source_row['Metric candidates']} candidates")
+
             st.divider()
             st.subheader("Enriched financial candidates")
             if metric_rows.empty:
