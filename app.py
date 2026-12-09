@@ -1198,18 +1198,40 @@ elif page == "Company Snapshot":
             if preliminary_rows:
                 prelim_df = pd.DataFrame(preliminary_rows)
                 st.dataframe(prelim_df[["Metric", "Extracted value", "Period", "Source document"]], use_container_width=True, hide_index=True)
-                trend_scores = []
+                def _period_key(value):
+                    match = re.search(r"FY\s*(\d{2,4})\s*[- ]?\s*Q([1-4])|Q([1-4])\s*[- ]?\s*FY\s*(\d{2,4})", str(value), re.I)
+                    if not match:
+                        return None
+                    if match.group(1):
+                        fy, quarter = int(match.group(1)), int(match.group(2))
+                    else:
+                        quarter, fy = int(match.group(3)), int(match.group(4))
+                    fy = fy if fy >= 100 else 2000 + fy
+                    return (fy, quarter)
+
+                prelim_df["_period_key"] = prelim_df["Period"].apply(_period_key)
+                prelim_df = prelim_df[prelim_df["_period_key"].notna()].copy()
+                metric_comparisons = []
                 for metric_name in ("Revenue", "Profit after tax (PAT)"):
                     metric_rows = prelim_df[(prelim_df["Metric"] == metric_name) & prelim_df["_numeric"].notna()].copy()
-                    metric_rows = metric_rows[metric_rows["Period"] != "Not detected"].drop_duplicates(subset=["Period"], keep="last")
-                    metric_rows = metric_rows.sort_values("Period")
-                    if len(metric_rows) >= 2:
-                        values = metric_rows["_numeric"].tolist()
-                        if values[-2] != 0:
-                            change = (values[-1] - values[-2]) / abs(values[-2])
-                            trend_scores.append(50 if abs(change) <= 0.05 else (100 if change > 0 else 0))
-                if trend_scores:
-                    preliminary_score = sum(trend_scores) / len(trend_scores)
+                    metric_rows = metric_rows.sort_values("_period_key").drop_duplicates(subset=["_period_key"], keep="last")
+                    by_period = {row["_period_key"]: row["_numeric"] for _, row in metric_rows.iterrows()}
+                    for (fy, quarter), current_value in by_period.items():
+                        if current_value is None:
+                            continue
+                        previous_quarter = (fy - 1, 4) if quarter == 1 else (fy, quarter - 1)
+                        previous_year = (fy - 1, quarter)
+                        if previous_quarter in by_period and by_period[previous_quarter] != 0:
+                            prior = by_period[previous_quarter]
+                            change = (current_value - prior) / abs(prior) * 100
+                            metric_comparisons.append({"Metric": metric_name, "Comparison": f"FY{str(fy)[-2:]} Q{quarter} vs prior quarter", "Change": f"{change:+.1f}%", "_score": max(0, min(100, 50 + change * 2))})
+                        if previous_year in by_period and by_period[previous_year] != 0:
+                            prior = by_period[previous_year]
+                            change = (current_value - prior) / abs(prior) * 100
+                            metric_comparisons.append({"Metric": metric_name, "Comparison": f"FY{str(fy)[-2:]} Q{quarter} vs same quarter prior year", "Change": f"{change:+.1f}%", "_score": max(0, min(100, 50 + change))})
+                if metric_comparisons:
+                    comparison_df = pd.DataFrame(metric_comparisons)
+                    preliminary_score = sum(row["_score"] for row in metric_comparisons) / len(metric_comparisons)
                     if preliminary_score >= 80:
                         preliminary_label = "Strong financial performance"
                     elif preliminary_score >= 65:
@@ -1218,10 +1240,11 @@ elif page == "Company Snapshot":
                         preliminary_label = "Average / Mixed performance"
                     else:
                         preliminary_label = "Weak financial performance"
-                    st.metric("Preliminary company performance score", f"{preliminary_score:.0f}/100", preliminary_label)
-                    st.caption(f"Preliminary trend coverage: {len(trend_scores)} of 2 available upload-stage indicators. Based only on the latest two detected periods per metric.")
+                    st.metric("Preliminary company performance score", f"{preliminary_score:.0f}/100", delta=preliminary_label)
+                    st.caption(f"Uses {len(metric_comparisons)} available Revenue/PAT comparisons. QoQ is used when the immediately preceding quarter exists; YoY is added when the same quarter in the prior financial year exists.")
+                    st.dataframe(comparison_df[["Metric", "Comparison", "Change"]], use_container_width=True, hide_index=True)
                 else:
-                    st.info("Financial values were extracted, but at least two comparable reporting periods are needed to calculate a preliminary performance trend score.")
+                    st.info("Financial values were extracted, but no comparable preceding quarter or same quarter in the prior financial year is available yet. The score will become more informative as quarterly history accumulates.")
             else:
                 st.info("Company documents are available, but the upload-stage parser did not capture Revenue or PAT values. Enrichment can add further metric candidates.")
         else:
