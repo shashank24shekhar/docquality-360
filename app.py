@@ -855,16 +855,12 @@ if page == "Overview":
                 "Stage": ["Upload · document quality", "Extraction · coverage proxy"],
                 "Score": [round(upload_score,1), round(extraction_proxy,1)],
             })
+            if enrichment_score is not None:
+                stage_chart = pd.concat([stage_chart, pd.DataFrame({"Stage":["Enrichment · metric coverage"],"Score":[enrichment_score]})], ignore_index=True)
             fig = px.line(stage_chart, x="Stage", y="Score", markers=True, range_y=[0,100], text="Score")
             fig.update_traces(line=dict(width=4), marker=dict(size=12), textposition="top center")
             fig.update_layout(height=330, margin=dict(l=15,r=15,t=25,b=65), yaxis_title="Score / 100", xaxis_title="", showlegend=False)
             st.plotly_chart(fig, use_container_width=True)
-            if enrichment_score is not None:
-                stage_chart = pd.concat([stage_chart, pd.DataFrame({"Stage":["Enrichment · metric coverage"],"Score":[enrichment_score]})], ignore_index=True)
-                fig = px.line(stage_chart, x="Stage", y="Score", markers=True, range_y=[0,100], text="Score")
-                fig.update_traces(line=dict(width=4), marker=dict(size=12), textposition="top center")
-                fig.update_layout(height=330, margin=dict(l=15,r=15,t=25,b=65), yaxis_title="Score / 100", xaxis_title="", showlegend=False)
-                st.plotly_chart(fig, use_container_width=True)
             st.caption("Enrichment score is coverage of distinct tracked metric types found in enriched sources, not correctness. Validation remains WIP.")
         else:
             st.info("Upload company documents to start measuring stage-level quality. The chart will populate as soon as the first PDFs are processed.")
