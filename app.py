@@ -1186,7 +1186,7 @@ elif page == "Company Snapshot":
                 for metric_name, field_name in (("Revenue", "revenue"), ("Profit after tax (PAT)", "pat")):
                     raw_value = doc.get(field_name)
                     if pd.notna(raw_value) and str(raw_value).strip() not in ("", "Not detected", "None"):
-                        numeric_match = re.search(r"-?\\d[\\d,]*(?:\\.\\d+)?", str(raw_value))
+                        numeric_match = re.search(r"-?\d[\d,]*(?:\.\d+)?", str(raw_value))
                         preliminary_rows.append({
                             "Metric": metric_name,
                             "Extracted value": str(raw_value),
