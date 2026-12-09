@@ -60,7 +60,11 @@ def company_alias_catalog():
 def detect_company_from_content(filename, text):
     """Resolve a company using filename and repeated mentions in the PDF text."""
     catalog = company_alias_catalog()
-    haystack = _norm_text(Path(filename).stem + " " + (text or "")[:30000])
+    full_text = text or ""
+    filename_text = _norm_text(Path(filename).stem)
+    opening_text = _norm_text(full_text[:12000])
+    full_haystack = _norm_text(full_text)
+    haystack = filename_text + " " + full_haystack
     hits = []
     for company, aliases in catalog.items():
         best = 0
@@ -70,7 +74,11 @@ def detect_company_from_content(filename, text):
                 continue
             count = len(re.findall(r"(?<![a-z0-9])" + re.escape(token) + r"(?![a-z0-9])", haystack))
             if count:
-                best = max(best, count + (3 if token in _norm_text(Path(filename).stem) else 0))
+                # Prefer filename and opening-page evidence over incidental mentions later.
+                opening_count = len(re.findall(r"(?<![a-z0-9])" + re.escape(token) + r"(?![a-z0-9])", opening_text))
+                filename_count = len(re.findall(r"(?<![a-z0-9])" + re.escape(token) + r"(?![a-z0-9])", filename_text))
+                weighted = count + (filename_count * 12) + (opening_count * 3)
+                best = max(best, weighted)
         if best:
             hits.append((best, company))
     hits.sort(reverse=True)
@@ -417,13 +425,17 @@ def process_file(upload, company, batch_id, ticker=""):
     # Every batch is now explicitly associated with one company.
     storage_company = company
 
-    # Run entity validation even for duplicates, so a duplicate cannot hide a mismatch.
-    detected_company = detect_company_mismatch(upload.name, text, company)
-    mismatch_message = (
-        f"COMPANY MISMATCH: this document appears to belong to {detected_company}, "
-        f"but the batch is assigned to {company}. The document was not added to this batch."
-        if detected_company else ""
-    )
+    # Run mismatch validation only when the user explicitly selected a company.
+    # Auto-detect must reach the content-based resolver below.
+    detected_company = None
+    mismatch_message = ""
+    if company != "Auto-detect":
+        detected_company = detect_company_mismatch(upload.name, text, company)
+        mismatch_message = (
+            f"COMPANY MISMATCH: this document appears to belong to {detected_company}, "
+            f"but the batch is assigned to {company}. The document was not added to this batch."
+            if detected_company else ""
+        )
 
     with db() as conn:
         dup = conn.execute("SELECT id FROM documents WHERE source_hash=?", (digest,)).fetchone()
