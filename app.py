@@ -362,6 +362,88 @@ def extract_pdf(data):
         return "\n".join(texts), len(pdf), pdf.is_encrypted, metadata
 
 
+
+DEEP_SEARCH_TERMS = {
+    "Revenue": [r"revenue from operations", r"total revenue", r"revenue", r"turnover", r"sales"],
+    "EBITDA": [r"\bEBITDA\b", r"operating earnings"],
+    "EBITDA margin": [r"EBITDA margin", r"EBITDA as a percentage"],
+    "Profit after tax (PAT)": [r"profit after tax", r"\bPAT\b", r"net profit", r"profit for the period"],
+    "PAT margin": [r"PAT margin", r"net profit margin"],
+    "EPS": [r"earnings per share", r"\bEPS\b"],
+    "Gross margin": [r"gross margin", r"gross profit margin"],
+    "Net debt": [r"net debt", r"net borrowings"],
+    "Operating cash flow": [r"cash generated from operations", r"cash flow from operating activities", r"operating cash flow"],
+    "Capital expenditure": [r"capital expenditure", r"\bcapex\b"],
+    "R&D expenditure": [r"research and development expenditure", r"R&D expenditure", r"research spend"],
+}
+
+def deep_search_financial_documents(documents):
+    """Context-aware full-text scan for financial metrics missed by first-pass extraction."""
+    findings = []
+    for _, doc in documents.iterrows():
+        source_path = str(doc.get("source_path") or "")
+        path = (BASE_DIR / source_path).resolve()
+        try:
+            if not path.is_relative_to(UPLOAD_DIR.resolve()) or not path.is_file():
+                continue
+            with fitz.open(path) as pdf:
+                pages = [(page.get_text("text") or "") for page in pdf]
+        except Exception:
+            continue
+
+        full_text = "\n".join(pages)
+        inferred_period = normalize_reporting_period(full_text, None, str(doc.get("filename") or ""))
+        # Half-year results cover two quarters. Use the publication/report date to
+        # identify the latest quarter only when the document explicitly says Q2/H1.
+        if inferred_period == "Not detected" or not inferred_period:
+            half_year = re.search(r"\bH1\s*(?:FY)?\s*['’]?(20\d{2}|\d{2})\b", full_text, re.I)
+            date_match = re.search(r"\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2},?\s+(20\d{2})", full_text, re.I)
+            if half_year and date_match:
+                year = int(half_year.group(1))
+                fy = year if year >= 100 else 2000 + year
+                month_name = re.search(r"\b(January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2},?\s+20\d{2}", full_text, re.I)
+                if month_name:
+                    month = datetime.strptime(month_name.group(1), "%B").month
+                    if month in (10, 11, 12):
+                        inferred_period = f"FY{str(fy)[-2:]} Q2"
+                    elif month in (7, 8, 9):
+                        inferred_period = f"FY{str(fy)[-2:]} Q2"
+                    elif month in (4, 5, 6):
+                        inferred_period = f"FY{str(fy)[-2:]} Q1"
+                    elif month in (1, 2, 3):
+                        inferred_period = f"FY{str(fy)[-2:]} Q4"
+
+        for page_no, page_text in enumerate(pages, start=1):
+            lines = [re.sub(r"\s+", " ", line).strip() for line in page_text.splitlines() if line.strip()]
+            for metric, patterns in DEEP_SEARCH_TERMS.items():
+                for idx, line in enumerate(lines):
+                    if not any(re.search(pattern, line, re.I) for pattern in patterns):
+                        continue
+                    context = " ".join(lines[max(0, idx-1):min(len(lines), idx+3)])
+                    # Capture numeric values in the same line or adjacent context.
+                    numeric = re.search(r"(?:₹|Rs\.?|INR)?\s*([-+]?\d[\d,]*(?:\.\d+)?)\s*(crore|cr\.?|lakh|million|billion|%)?", context, re.I)
+                    if not numeric:
+                        continue
+                    value = numeric.group(1).replace(",", "")
+                    unit = (numeric.group(2) or "").strip()
+                    if not unit and not re.search(r"(?:₹|Rs\.?|INR)", context, re.I):
+                        continue
+                    findings.append({
+                        "Company": str(doc.get("company") or ""),
+                        "Document": str(doc.get("filename") or ""),
+                        "Document period": str(doc.get("period") or "Not detected"),
+                        "Inferred period": inferred_period or "Not detected",
+                        "Metric candidate": metric,
+                        "Value candidate": f"{value} {unit}".strip(),
+                        "Page": page_no,
+                        "Evidence": context[:420],
+                    })
+                    break
+    if not findings:
+        return pd.DataFrame(columns=["Company","Document","Document period","Inferred period","Metric candidate","Value candidate","Page","Evidence"])
+    result = pd.DataFrame(findings).drop_duplicates(subset=["Document","Metric candidate","Page","Evidence"])
+    return result
+
 def detect_type(text):
     low = text.lower()
     for name, hints in TYPE_HINTS.items():
@@ -1530,6 +1612,24 @@ elif page == "Extraction Analytics":
             display = view[["id","filename","company","doc_type","period","quality_score","quality_bucket","document_category"]].copy()
             st.dataframe(display, use_container_width=True, hide_index=True)
             st.download_button("Export selected document scores (CSV)", display.to_csv(index=False), "docquality_selected_scores.csv", "text/csv")
+
+            st.divider()
+            st.subheader("Deep search · Find missed financial data")
+            st.caption("Searches the full text of selected PDFs for financial values that the first-pass extraction may have missed. It uses metric synonyms, nearby numerical context and reporting-period clues, then shows page-level evidence for review.")
+            if st.button("🔎 Deep search documents", key="deep_search_documents"):
+                with st.spinner("Scanning full document text and matching financial context..."):
+                    st.session_state["deep_search_results"] = deep_search_financial_documents(view)
+                    st.session_state["deep_search_batch"] = chosen_batch
+                    st.session_state["deep_search_company"] = chosen_company
+            deep_results = st.session_state.get("deep_search_results")
+            if isinstance(deep_results, pd.DataFrame):
+                if not deep_results.empty:
+                    st.success(f"Found {len(deep_results)} potential financial data points. These are candidates, not validated facts.")
+                    st.dataframe(deep_results, use_container_width=True, hide_index=True)
+                    st.download_button("Download deep-search findings (CSV)", deep_results.to_csv(index=False), "docquality_deep_search_findings.csv", "text/csv")
+                else:
+                    st.info("No additional metric candidates were found in the selected documents. Try broadening the batch or company filters.")
+
         else:
             st.warning("No documents match the selected filters. Try selecting more buckets or another batch.")
 
