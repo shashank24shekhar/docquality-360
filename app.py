@@ -623,6 +623,13 @@ def extract_financial_candidates(text, company, period, source_type, source_name
                 if not value_info:
                     continue
                 raw, normalized, normalized_unit, currency = value_info
+                # Basic semantic unit guard: percentage metrics must carry %, while
+                # absolute financial metrics must not be captured from a percentage.
+                percentage_metrics = {"EBITDA margin", "PAT margin", "Gross margin"}
+                if metric in percentage_metrics and normalized_unit != "%":
+                    continue
+                if metric not in percentage_metrics and normalized_unit == "%":
+                    continue
                 evidence = (text[max(0,start-100):min(len(text),end+180)]).replace("\n"," ").strip()[:420]
                 rows.append({
                     "metric": metric, "reported_value": raw,
