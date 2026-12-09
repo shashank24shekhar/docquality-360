@@ -1119,10 +1119,25 @@ def verify_reset_password(candidate):
 def reset_all_workspace_data():
     """Clear all user-generated workspace records and uploaded PDFs; retain schema and app code."""
     with db() as conn:
-        for table in ("enrichment_metrics", "enrichment_runs", "document_attempts", "documents", "batches", "custom_metric_catalog"):
+        # Delete dependent provenance rows before their parent enrichment metrics.
+        for table in (
+            "enrichment_metric_sources",
+            "enrichment_metrics",
+            "enrichment_runs",
+            "document_attempts",
+            "documents",
+            "batches",
+            "custom_metric_catalog",
+        ):
             conn.execute(f"DELETE FROM {table}")
-        for table in ("documents", "document_attempts", "enrichment_metrics"):
-            conn.execute(f"DELETE FROM sqlite_sequence WHERE name=?", (table,))
+        for table in (
+            "documents",
+            "document_attempts",
+            "enrichment_metrics",
+            "enrichment_metric_sources",
+            "custom_metric_catalog",
+        ):
+            conn.execute("DELETE FROM sqlite_sequence WHERE name=?", (table,))
     for path in UPLOAD_DIR.iterdir():
         if path.is_file() or path.is_symlink():
             path.unlink()
