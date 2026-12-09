@@ -38,6 +38,91 @@ COMPANY_ALIASES = {
 }
 
 
+def _norm_text(value):
+    return re.sub(r"[^a-z0-9]+", " ", (value or "").lower()).strip()
+
+
+def company_alias_catalog():
+    """Tracked companies plus companies already present in this workspace."""
+    catalog = {name: list(aliases) for name, aliases in COMPANY_ALIASES.items()}
+    try:
+        with db() as conn:
+            rows = conn.execute("SELECT DISTINCT company FROM documents WHERE company IS NOT NULL").fetchall()
+        for row in rows:
+            name = (row["company"] or "").strip()
+            if name and name not in ("Needs company assignment", "Auto-detect"):
+                catalog.setdefault(name, [name])
+    except Exception:
+        pass
+    return catalog
+
+
+def detect_company_from_content(filename, text):
+    """Resolve a company using filename and repeated mentions in the PDF text."""
+    catalog = company_alias_catalog()
+    haystack = _norm_text(Path(filename).stem + " " + (text or "")[:30000])
+    hits = []
+    for company, aliases in catalog.items():
+        best = 0
+        for alias in set(aliases + [company]):
+            token = _norm_text(alias)
+            if len(token) < 4:
+                continue
+            count = len(re.findall(r"(?<![a-z0-9])" + re.escape(token) + r"(?![a-z0-9])", haystack))
+            if count:
+                best = max(best, count + (3 if token in _norm_text(Path(filename).stem) else 0))
+        if best:
+            hits.append((best, company))
+    hits.sort(reverse=True)
+    if not hits:
+        return None, "No known company alias found"
+    if len(hits) > 1 and hits[0][0] == hits[1][0]:
+        return None, "Ambiguous company mentions: " + ", ".join(x[1] for x in hits if x[0] == hits[0][0])
+    return hits[0][1], f"Matched company aliases ({hits[0][0]} signals)"
+
+
+def normalize_reporting_period(text, detected_period=None):
+    """Indian FY: Apr-Jun Q1, Jul-Sep Q2, Oct-Dec Q3, Jan-Mar Q4."""
+    source = " ".join(x for x in [detected_period or "", (text or "")[:20000]] if x)
+    low = source.lower()
+    explicit = re.search(r"\b(?:fy\s*)?(20\d{2})\s*[-/]?\s*(?:q\s*([1-4])|q([1-4]))\b", low)
+    if explicit:
+        year = int(explicit.group(1))
+        q = int(explicit.group(2) or explicit.group(3))
+        fy = year + 1 if year <= 2098 else year
+        # FY27 or FY2027 are canonical display labels.
+        fy_label = str(fy)[-2:] if fy < 2100 else str(fy)
+        return f"FY{fy_label} Q{q}"
+
+    # Prefer explicit quarter-ended dates; then month/year references.
+    date_patterns = [
+        r"\b(?:quarter|period)\s+ended\s+(\d{1,2})\s+([a-z]{3,9})\s+(20\d{2})",
+        r"\b(?:quarter|period)\s+ended\s+([a-z]{3,9})\s+(\d{1,2}),?\s+(20\d{2})",
+        r"\b(\d{1,2})[- /]([a-z]{3,9})[- /](20\d{2})\b",
+        r"\b([a-z]{3,9})\s+(20\d{2})\b",
+    ]
+    month_map = {m.lower(): i for i,m in enumerate(["January","February","March","April","May","June","July","August","September","October","November","December"],1)}
+    month_map.update({k[:3]:v for k,v in list(month_map.items())})
+    found = None
+    for idx, pattern in enumerate(date_patterns):
+        m = re.search(pattern, low)
+        if not m:
+            continue
+        groups = m.groups()
+        month_token = groups[1] if idx in (0,2) else groups[0]
+        year_token = groups[2] if idx in (0,2) else groups[2] if idx == 1 else groups[1]
+        month = month_map.get(month_token[:3])
+        if month and year_token:
+            found = (month, int(year_token))
+            break
+    if not found:
+        return None
+    month, year = found
+    q = ((month - 4) % 12) // 3 + 1
+    fy_end = year + 1 if month >= 4 else year
+    return f"FY{str(fy_end)[-2:]} Q{q}"
+
+
 def detect_company_mismatch(filename, text, selected_company):
     """Detect clear tracked-company conflicts using filename and extracted PDF text."""
     if not selected_company:
@@ -130,6 +215,8 @@ def init_db():
         """)
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(documents)")}
         migrations = {
+            "original_period": "TEXT",
+            "company_detection_note": "TEXT",
             "source_path": "TEXT",
             "ticker": "TEXT",
             "validation_status": "TEXT",
@@ -322,7 +409,26 @@ def process_file(upload, company, batch_id, ticker=""):
         log_attempt(upload.name, company, digest, "Company mismatch", mismatch_message)
         return {"outcome": "Company mismatch", "message": mismatch_message}
 
+    detected_company, detection_note = detect_company_from_content(upload.name, text)
+    if company == "Auto-detect":
+        if not detected_company:
+            log_attempt(upload.name, "Needs company assignment", digest, "Needs company assignment", detection_note)
+            return {"outcome": "Needs company assignment", "message": detection_note}
+        storage_company = detected_company
+    else:
+        # A user-selected collection is authoritative unless clear conflicting evidence exists.
+        if detected_company and detected_company != company:
+            mismatch_message = (
+                f"Detected {detected_company} in the PDF, but upload was assigned to {company}. "
+                "Choose the correct company or use Auto-detect."
+            )
+            log_attempt(upload.name, company, digest, "Company mismatch", mismatch_message)
+            return {"outcome": "Company mismatch", "message": mismatch_message}
+        storage_company = company
+
     result = score_document(text, pages)
+    original_period = result["period"]
+    normalized_period = normalize_reporting_period(text, original_period) or original_period
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(upload.name).name)
     stored = UPLOAD_DIR / f"{digest[:12]}_{safe}"
     stored.write_bytes(data)
@@ -333,15 +439,16 @@ def process_file(upload, company, batch_id, ticker=""):
             INSERT INTO documents (
                 filename, company, period, doc_type, pages, characters, revenue, pat,
                 extraction_status, quality_score, exceptions, source_hash, processed_at,
-                source_path, ticker, validation_status, validation_notes,
+                original_period, company_detection_note, source_path, ticker, validation_status, validation_notes,
                 text_extraction_method, batch_id, quality_bucket, readability_score,
                 completeness_score, metadata_score, traceability_score, document_category
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """, (
-            upload.name, storage_company, result["period"], result["doc_type"], pages,
+            upload.name, storage_company, normalized_period, result["doc_type"], pages,
             result["characters"], result["revenue"], result["pat"],
             "Processed", result["score"], exceptions, digest,
             datetime.now().isoformat(timespec="seconds"),
+            original_period, detection_note,
             str(stored.relative_to(BASE_DIR)), ticker or None,
             "Passed heuristic company check", " ".join(result["notes"]),
             "Text extraction" if result["characters"] >= 120 else "OCR required",
