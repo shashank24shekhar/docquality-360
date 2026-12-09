@@ -352,7 +352,6 @@ def init_db():
             )
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_enrichment_content_hash ON enrichment_metrics(content_hash)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_enrichment_content_hash ON enrichment_metrics(content_hash)")
         conn.execute("UPDATE enrichment_metrics SET review_status='Pending review' WHERE review_status IS NULL OR review_status=''")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_enrichment_company ON enrichment_metrics(company)")
         conn.execute("""
