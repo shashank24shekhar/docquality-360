@@ -1397,429 +1397,117 @@ if page == "Overview":
 
 elif page == "Company Snapshot":
     st.header("Company Snapshot")
-    st.caption("A business-friendly view of reviewed financial information. Unreviewed parser candidates are kept separate and never drive the company assessment.")
+    st.caption("A simple view of the latest available financial metrics, with units, reporting periods and review status.")
+
     companies = sorted([c for c in df["company"].dropna().unique().tolist() if c not in ("Auto-detect", "Needs company assignment")]) if not df.empty else []
     with db() as conn:
         enriched_companies = pd.read_sql_query("SELECT DISTINCT company FROM enrichment_metrics ORDER BY company", conn)
     companies = sorted(set(companies + enriched_companies["company"].dropna().tolist()))
+
     if not companies:
         st.info("No company data is available yet. Upload documents and run enrichment first.")
     else:
         selected_snapshot_company = st.selectbox("Company", companies, key="snapshot_company")
         with db() as conn:
-            snapshot_all = pd.read_sql_query("SELECT * FROM enrichment_metrics WHERE company=? ORDER BY created_at DESC, id DESC", conn, params=(selected_snapshot_company,))
+            all_metrics = pd.read_sql_query(
+                "SELECT * FROM enrichment_metrics WHERE company=? ORDER BY created_at DESC, id DESC",
+                conn, params=(selected_snapshot_company,)
+            )
+
         company_docs = df[df["company"] == selected_snapshot_company].copy() if not df.empty else pd.DataFrame()
         doc_periods = company_docs["period"].dropna().astype(str).tolist() if not company_docs.empty else []
-        enrichment_periods = snapshot_all["reporting_period"].dropna().astype(str).tolist() if not snapshot_all.empty else []
-        available_periods = sorted({p for p in doc_periods + enrichment_periods if p and p != "Not detected"}, reverse=True)
-        period_options = ["All periods"] + available_periods
-        snapshot_period = st.selectbox("Reporting period (optional)", period_options, key="snapshot_period")
-        snapshot = snapshot_all if snapshot_period == "All periods" else snapshot_all[snapshot_all["reporting_period"] == snapshot_period]
-        docs_view = company_docs if snapshot_period == "All periods" else company_docs[company_docs["period"].astype(str) == snapshot_period]
+        metric_periods = all_metrics["reporting_period"].dropna().astype(str).tolist() if not all_metrics.empty else []
+        periods = sorted({x for x in doc_periods + metric_periods if x and x.lower() not in ("not detected", "none", "nan")}, reverse=True)
+        period_options = ["All periods"] + periods
+        selected_period = st.selectbox("Reporting period", period_options, key="snapshot_period")
+        metrics = all_metrics.copy()
+        if selected_period != "All periods":
+            metrics = metrics[metrics["reporting_period"].astype(str) == selected_period]
 
-        # Always render the uploaded source layer independently of enrichment.
-        st.subheader("Uploaded source documents")
-        if docs_view.empty:
-            st.info("No uploaded documents are tagged to this reporting period. Check the document period in Document Explorer.")
+        if metrics.empty:
+            st.info("No financial metrics found for this selection. Upload documents and run Enrichment Centre.")
         else:
-            source_cols = [c for c in [
-                "filename", "period", "doc_type", "revenue", "pat",
-                "extraction_status", "quality_bucket", "processed_at"
-            ] if c in docs_view.columns]
-            source_view = docs_view[source_cols].copy().rename(columns={
-                "filename": "Source document",
-                "period": "Reporting period",
-                "doc_type": "Document type",
-                "revenue": "Revenue captured at upload",
-                "pat": "PAT captured at upload",
-                "extraction_status": "Extraction status",
-                "quality_bucket": "Document quality",
-                "processed_at": "Uploaded / processed",
-            })
-            st.dataframe(source_view, use_container_width=True, hide_index=True)
-            st.caption("These are original upload-stage results. They remain visible whether enrichment finds additional metrics or not.")
-
-        def _snapshot_period_key(value):
-            match = re.search(r"FY\s*(\d{2,4})\s*[- ]?\s*Q([1-4])|Q([1-4])\s*[- ]?\s*FY\s*(\d{2,4})", str(value), re.I)
-            if not match:
-                return None
-            if match.group(1):
-                fy, quarter = int(match.group(1)), int(match.group(2))
-            else:
-                quarter, fy = int(match.group(3)), int(match.group(4))
-            return (fy if fy >= 100 else 2000 + fy, quarter)
-
-        preliminary_score = None
-        st.subheader("Initial Financial Health Score")
-        st.caption("Calculated automatically from Revenue and PAT values captured during upload. Enrichment adds more reviewed metrics and can refine this same assessment.")
-        if not company_docs.empty or not snapshot_all.empty:
-            upload_rows = []
-            for _, doc in company_docs.iterrows():
-                period_text = str(doc.get("period") or "Not detected")
-                period_key = _snapshot_period_key(period_text)
-                if period_key is None:
-                    continue
-                for metric_name, field_name in (("Revenue", "revenue"), ("Profit after tax (PAT)", "pat")):
-                    raw_value = doc.get(field_name)
-                    if pd.notna(raw_value) and str(raw_value).strip() not in ("", "Not detected", "None"):
-                        number = re.search(r"-?\d[\d,]*(?:\.\d+)?", str(raw_value))
-                        if number:
-                            upload_rows.append({
-                                "Metric": metric_name,
-                                "Extracted value": str(raw_value),
-                                "Period": period_text,
-                                "_period_key": period_key,
-                                "_numeric": float(number.group(0).replace(",", "")),
-                                "_doc_id": int(doc.get("id", 0) or 0),
-                                "Source document": str(doc.get("filename") or ""),
-                            })
-
-            # Deep Search/enrichment values supplement upload-stage extraction.
-            # Pending candidates inform this provisional score only; the updated score
-            # below remains restricted to Reviewed/Validated records.
-            if not snapshot_all.empty:
-                for _, metric_row in snapshot_all.iterrows():
-                    metric_name = canonical_financial_metric(metric_row.get("metric"))
-                    if metric_name not in ("Revenue", "Profit after tax (PAT)"):
-                        continue
-                    period_text = str(metric_row.get("reporting_period") or "")
-                    period_key = _snapshot_period_key(period_text)
-                    numeric_value = pd.to_numeric(metric_row.get("normalized_value"), errors="coerce")
-                    if period_key is None or pd.isna(numeric_value):
-                        continue
-                    upload_rows.append({
-                        "Metric": metric_name,
-                        "Extracted value": str(metric_row.get("reported_value") or numeric_value),
-                        "Period": period_text,
-                        "_period_key": period_key,
-                        "_numeric": float(numeric_value),
-                        "_doc_id": 1000000000 + int(metric_row.get("id", 0) or 0),
-                        "Source document": str(metric_row.get("source_name") or "Enrichment source"),
-                        "_review_status": str(metric_row.get("review_status") or "Pending review"),
-                    })
-
-            if upload_rows:
-                upload_df = pd.DataFrame(upload_rows)
-                upload_df = upload_df.sort_values("_doc_id").drop_duplicates(subset=["Metric", "_period_key"], keep="last")
-                display_upload = upload_df if snapshot_period == "All periods" else upload_df[upload_df["_period_key"] == _snapshot_period_key(snapshot_period)]
-                if not display_upload.empty:
-                    st.dataframe(display_upload[["Metric", "Extracted value", "Period", "Source document"]], use_container_width=True, hide_index=True)
-
-                target_key = _snapshot_period_key(snapshot_period) if snapshot_period != "All periods" else (max(upload_df["_period_key"].tolist()) if not upload_df.empty else None)
-                comparisons = []
-                if target_key is not None:
-                    for metric_name in ("Revenue", "Profit after tax (PAT)"):
-                        metric_rows = upload_df[upload_df["Metric"] == metric_name].sort_values("_doc_id").drop_duplicates(subset=["_period_key"], keep="last")
-                        values = {row["_period_key"]: row["_numeric"] for _, row in metric_rows.iterrows()}
-                        current = values.get(target_key)
-                        if current is None:
-                            continue
-                        prev_q = (target_key[0] - 1, 4) if target_key[1] == 1 else (target_key[0], target_key[1] - 1)
-                        prev_y = (target_key[0] - 1, target_key[1])
-                        for label, prior_key in (("QoQ", prev_q), ("YoY", prev_y)):
-                            prior = values.get(prior_key)
-                            if prior is None or prior == 0:
-                                continue
-                            change = (current - prior) / abs(prior) * 100
-                            # Directional trend score; flat within 5% is neutral.
-                            score = 50 if abs(change) <= 5 else (100 if change > 0 else 0)
-                            comparisons.append({"Metric": metric_name, "Comparison": label, "Change": f"{change:+.1f}%", "_score": score})
-
-                if comparisons:
-                    preliminary_score = sum(row["_score"] for row in comparisons) / len(comparisons)
-                    initial_label = "Strong financial health" if preliminary_score >= 80 else "Good financial health · some watchpoints" if preliminary_score >= 65 else "Average / mixed financial health" if preliminary_score >= 40 else "Weak financial health"
-                    st.metric("Initial Financial Health Score", f"{preliminary_score:.0f}/100", delta=initial_label)
-                    pending_used = upload_df.get("_review_status", pd.Series(dtype=str)).astype(str).str.contains("Pending", case=False).any()
-                    score_basis = "includes pending Deep Search candidates; provisional until reviewed" if pending_used else "based on upload-stage and reviewed enrichment values"
-                    st.caption(f"Based on {len(comparisons)} available Revenue/PAT comparisons for {snapshot_period if snapshot_period != 'All periods' else 'the latest available quarter'}; {score_basis}.")
-                    st.dataframe(pd.DataFrame(comparisons)[["Metric", "Comparison", "Change"]], use_container_width=True, hide_index=True)
-                else:
-                    st.info("Not enough trend data available to calculate an initial Financial Health Score. A previous quarter or comparable prior-year quarter is required.")
-            else:
-                st.info("Documents are available, but upload-stage extraction did not capture usable Revenue or PAT values.")
-        else:
-            st.info("No uploaded documents are available for this company yet.")
-
-        st.divider()
-        st.subheader("Enriched and reviewed financial information")
-        if snapshot.empty:
-            if snapshot_all.empty:
-                st.info("No enrichment observations are saved for this company yet. This does not affect the uploaded source documents shown above.")
-            else:
-                other_periods = sorted(snapshot_all["reporting_period"].dropna().astype(str).unique().tolist())
-                st.info(
-                    f"No enrichment observations match {snapshot_period}. "
-                    f"There are {len(snapshot_all)} enrichment record(s) for this company in other or differently labelled periods: "
-                    + (", ".join(other_periods) if other_periods else "period not identified")
-                    + ". Original upload-stage data remains available above."
-                )
-                st.caption("Check the reporting-period labels and review status in the Enrichment Centre. A period mismatch does not remove the uploaded document data.")
-        else:
-            status = snapshot["review_status"].fillna("Pending review")
-            reviewed = snapshot[status.isin(["Reviewed", "Validated"])].copy()
-            pending = snapshot[~status.isin(["Reviewed", "Validated", "Rejected"])].copy()
-            rejected = snapshot[status == "Rejected"].copy()
+            metrics["Review status"] = metrics["review_status"].fillna("Pending review")
+            metrics["_canonical"] = metrics["metric"].apply(canonical_financial_metric)
+            metrics["_numeric"] = pd.to_numeric(metrics["normalized_value"], errors="coerce")
+            metrics["_display_value"] = metrics.apply(
+                lambda r: f"{r['_numeric']:,.4g}" if pd.notna(r["_numeric"]) else str(r.get("reported_value") or "—"),
+                axis=1
+            )
+            metrics["_unit"] = metrics.apply(
+                lambda r: str(r.get("normalized_unit") or r.get("currency") or "Unit not identified").strip(),
+                axis=1
+            )
+            metrics["_unit"] = metrics["_unit"].replace({"": "Unit not identified", "nan": "Unit not identified", "None": "Unit not identified", "reported unit": "Unit not identified"})
 
             st.subheader("Financial highlights")
-            st.caption("Latest available values are shown even while pending review. Pending values are provisional and must not be treated as verified.")
+            st.caption("Latest available values are shown below. Pending values are provisional; reviewed and validated values are verified by your review workflow.")
             highlight_names = ["Revenue", "EBITDA", "EBITDA margin", "Profit after tax (PAT)", "EPS"]
             highlight_cols = st.columns(5)
             for col, metric_name in zip(highlight_cols, highlight_names):
-                subset = snapshot[snapshot["metric"].apply(canonical_financial_metric) == metric_name].copy()
+                rows = metrics[metrics["_canonical"] == metric_name].sort_values(["created_at", "id"], ascending=[False, False])
                 with col:
                     st.markdown(f"**{metric_name}**")
-                    if subset.empty:
+                    if rows.empty:
                         st.markdown("—")
-                        st.caption("No candidate found")
+                        st.caption("Not available")
                     else:
-                        subset["_period_key"] = subset["reporting_period"].apply(_snapshot_period_key)
-                        if snapshot_period != "All periods":
-                            requested_key = _snapshot_period_key(snapshot_period)
-                            if requested_key is not None:
-                                subset = subset[subset["_period_key"] == requested_key]
-                        subset = subset.sort_values(["created_at", "id"], ascending=[False, False])
-                        record = subset.iloc[0] if not subset.empty else None
-                        if record is None:
-                            st.markdown("—")
-                            st.caption("No candidate for selected period")
-                        else:
-                            value = pd.to_numeric(pd.Series([record.get("normalized_value")]), errors="coerce").iloc[0]
-                            unit = str(record.get("normalized_unit") or "").strip()
-                            if unit.lower() in ("", "reported unit", "none", "nan"):
-                                unit = str(record.get("currency") or "").strip()
-                            if pd.notna(value):
-                                st.markdown(f"**{value:,.4g} {unit}**".rstrip())
-                            else:
-                                st.markdown(f"**{record.get('reported_value') or '—'}**")
-                            status_label = str(record.get("review_status") or "Pending review")
-                            st.caption(f"{record.get('reporting_period') or 'Period unknown'} · {status_label}")
-
-            st.subheader("Financial performance")
-            if reviewed.empty:
-                st.info("No values have been reviewed yet. Review candidates below before using them in the snapshot.")
-            else:
-                friendly = reviewed.drop_duplicates(subset=["metric","reporting_period"], keep="first").copy()
-                friendly["Metric"] = friendly["metric"]
-                friendly["Reported value"] = friendly.apply(lambda r: (f"{r['normalized_value']:g} {r['normalized_unit']}" if pd.notna(r["normalized_value"]) else str(r["reported_value"])), axis=1)
-                friendly["Period"] = friendly["reporting_period"].replace({"Not detected":"Period not identified"})
-                friendly["Source"] = friendly["source_name"]
-                friendly["Review status"] = friendly["review_status"]
-                friendly["Confidence score"] = friendly.apply(metric_confidence_score, axis=1).astype(int).astype(str) + "/100"
-                st.dataframe(friendly[["Metric","Reported value","Period","Source","Review status","Confidence score"]], use_container_width=True, hide_index=True)
-                with st.expander("Historical performance"):
-                    st.dataframe(friendly[["Metric","Reported value","Period","Source"]], use_container_width=True, hide_index=True)
+                        rec = rows.iloc[0]
+                        st.markdown(f"### {rec['_display_value']} {rec['_unit']}")
+                        st.caption(f"{rec.get('reporting_period') or 'Period unknown'} · {rec['Review status']}")
 
             st.divider()
-            st.subheader("Financial data review")
-            st.caption("Review available financial values and confidence. Missing units or periods are omitted; no source value is verified automatically.")
-            review_rows = snapshot.copy()
-            review_rows["Review status"] = review_rows["review_status"].fillna("Pending review")
-            review_rows["Confidence score"] = review_rows.apply(metric_confidence_score, axis=1).astype(int).astype(str) + "/100"
-            review_rows["Financial metric"] = review_rows["metric"]
-            review_rows["Original reported value"] = review_rows["reported_value"].fillna("").astype(str)
-            review_rows["Normalised value"] = review_rows.apply(
-                lambda r: f"{float(r['normalized_value']):,.4g}" if pd.notna(pd.to_numeric(r["normalized_value"], errors="coerce")) else "",
-                axis=1
+            st.subheader("Financial metrics")
+            display = metrics.sort_values(["created_at", "id"], ascending=[False, False]).drop_duplicates(
+                subset=["_canonical", "reporting_period"], keep="first"
+            ).copy()
+            display["Metric"] = display["_canonical"].replace({"": "Unmapped metric"})
+            display["Value"] = display.apply(lambda r: f"{r['_display_value']} {r['_unit']}", axis=1)
+            display["Reporting period"] = display["reporting_period"].fillna("Period not identified")
+            display["Review status"] = display["Review status"].fillna("Pending review")
+            display["Source document"] = display["source_name"].fillna("")
+            st.dataframe(
+                display[["Metric", "Value", "Reporting period", "Review status", "Source document"]],
+                use_container_width=True, hide_index=True
             )
-            review_rows["Unit / scale"] = review_rows.apply(
-                lambda r: str(r.get("normalized_unit") or r.get("currency") or "Not identified"),
-                axis=1
-            )
-            review_rows["Available value"] = review_rows.apply(
-                lambda r: (f"{r['Normalised value']} {r['Unit / scale']}" if r["Normalised value"] else r["Original reported value"]),
-                axis=1
-            )
-            review_rows["Validation flag"] = review_rows.apply(
-                lambda r: "Check: value resembles a year" if (
-                    pd.notna(pd.to_numeric(r.get("normalized_value"), errors="coerce"))
-                    and 1900 <= float(r["normalized_value"]) <= 2100
-                    and canonical_financial_metric(r["metric"]) in ("Revenue", "EBITDA", "Profit after tax (PAT)", "Operating cash flow", "Net debt")
-                ) else ("Unit missing — verify source" if str(r.get("normalized_unit") or "").lower() in ("", "reported unit", "none", "nan") else ""),
-                axis=1
-            )
-            review_rows["Reporting period"] = review_rows["reporting_period"].apply(lambda v: "" if pd.isna(v) or str(v).strip().lower() in ("", "not detected") else str(v))
-            review_rows["Source"] = review_rows["source_name"]
-            review_rows["Source type"] = review_rows["source_type"].apply(lambda v: "External URL · unverified" if v == "User URL" else "Uploaded document")
-            st.dataframe(review_rows[["Financial metric","Original reported value","Normalised value","Unit / scale","Validation flag","Reporting period","Source","Source type","Confidence score","Review status"]], use_container_width=True, hide_index=True)
-            st.caption("Confidence measures evidence completeness, not the probability that a value is correct. External URL content remains unverified until checked.")
-            pending_ids = pending["id"].astype(int).tolist()
-            if pending_ids:
-                selected_id = st.selectbox("Choose a candidate to review", pending_ids, format_func=lambda x: f"{pending.loc[pending['id']==x,'metric'].iloc[0]} · {pending.loc[pending['id']==x,'reported_value'].iloc[0]}", key="snapshot_review_candidate")
-                candidate = pending[pending["id"] == selected_id].iloc[0]
-                st.write(f"**{candidate['metric']}** · **{candidate['reported_value']}**")
-                st.caption(f"Review status: {candidate.get('review_status') or 'Pending review'} · Confidence is already shown in the financial metrics table.")
-                if candidate["source_type"] == "User URL":
-                    st.warning("External URL: publisher credibility, article accuracy and reported figures have not been independently verified. Check the original source before accepting this value.")
-                    if candidate.get("source_url"): st.markdown(f"[Open original URL]({candidate['source_url']})")
+
+            pending = metrics[~metrics["Review status"].isin(["Reviewed", "Validated", "Rejected"])].copy()
+            with st.expander(f"Review pending metrics ({len(pending)})"):
+                st.caption("Review values against the source document before accepting or validating them.")
+                if pending.empty:
+                    st.success("No pending metrics for this selection.")
                 else:
-                    st.caption(f"Source document: {candidate['source_name']}")
-                c1,c2,c3 = st.columns(3)
-                with c1:
-                    if st.button("Mark reviewed", key="accept_metric_candidate"):
-                        with db() as conn: conn.execute("UPDATE enrichment_metrics SET review_status='Reviewed', classification='User reviewed' WHERE id=?", (int(selected_id),))
-                        st.rerun()
-                with c2:
-                    if st.button("Validate", key="validate_metric_candidate"):
-                        with db() as conn: conn.execute("UPDATE enrichment_metrics SET review_status='Validated', classification='User validated' WHERE id=?", (int(selected_id),))
-                        st.rerun()
-                with c3:
-                    if st.button("Reject", key="reject_metric_candidate"):
-                        with db() as conn: conn.execute("UPDATE enrichment_metrics SET review_status='Rejected', classification='Rejected candidate' WHERE id=?", (int(selected_id),))
-                        st.rerun()
-            else:
-                st.success("No pending candidates for this selection.")
-
-            st.divider()
-            st.subheader(f"{selected_snapshot_company} · Current Financial Profile Score")
-            st.caption("Assesses the latest reviewed financial-condition metrics. It can be calculated from one reporting period; historical comparisons are not required. Pending candidates are not included.")
-            profile_history = snapshot_all[snapshot_all["review_status"].fillna("Pending review").isin(["Reviewed", "Validated"])].copy()
-            profile_history["_period_key"] = profile_history["reporting_period"].apply(_snapshot_period_key)
-            profile_history["normalized_value"] = pd.to_numeric(profile_history["normalized_value"], errors="coerce")
-            profile_history = profile_history.dropna(subset=["_period_key", "normalized_value"])
-            profile_target = _snapshot_period_key(snapshot_period) if snapshot_period != "All periods" else (max(profile_history["_period_key"].tolist()) if not profile_history.empty else None)
-            if profile_target is not None:
-                profile_current = profile_history[profile_history["_period_key"] == profile_target].copy()
-            else:
-                profile_current = pd.DataFrame()
-            profile_current["_canonical_metric"] = profile_current["metric"].apply(canonical_financial_metric) if not profile_current.empty else pd.Series(dtype=str)
-            profile_rules = {
-                "EBITDA margin": ("Profitability & margins", 30),
-                "PAT margin": ("Profitability & margins", 30),
-                "Gross margin": ("Profitability & margins", 15),
-                "Operating cash flow": ("Cash generation", 15),
-                "Net debt": ("Balance sheet", 10),
-            }
-            profile_scores = {}
-            profile_evidence = []
-            for metric_name, (dimension, weight) in profile_rules.items():
-                metric_rows = profile_current[profile_current["_canonical_metric"] == metric_name]
-                if metric_rows.empty:
-                    continue
-                current_value = float(metric_rows.sort_values(["created_at", "id"]).iloc[-1]["normalized_value"])
-                if metric_name == "EBITDA margin":
-                    metric_score = 100 if current_value >= 20 else 70 if current_value >= 12 else 40 if current_value >= 6 else 15
-                    unit_label = "%"
-                elif metric_name == "PAT margin":
-                    metric_score = 100 if current_value >= 10 else 70 if current_value >= 5 else 40 if current_value >= 0 else 0
-                    unit_label = "%"
-                elif metric_name == "Gross margin":
-                    metric_score = 100 if current_value >= 40 else 70 if current_value >= 25 else 40 if current_value >= 10 else 15
-                    unit_label = "%"
-                elif metric_name == "Operating cash flow":
-                    metric_score = 100 if current_value > 0 else 0
-                    unit_label = str(metric_rows.iloc[-1].get("normalized_unit") or "")
-                else:
-                    metric_score = 70 if current_value <= 0 else 40
-                    unit_label = str(metric_rows.iloc[-1].get("normalized_unit") or "")
-                profile_scores.setdefault(dimension, []).append(metric_score)
-                profile_evidence.append({"Metric": metric_name, "Current value": f"{current_value:g} {unit_label}".strip(), "Profile score": f"{metric_score}/100"})
-            profile_weight = sum({"Profitability & margins": 60, "Cash generation": 15, "Balance sheet": 10}.get(name, 0) for name in profile_scores)
-            if profile_evidence and profile_weight >= 15:
-                profile_dimension_values = {name: sum(vals) / len(vals) for name, vals in profile_scores.items()}
-                profile_score = sum(profile_dimension_values[name] * {"Profitability & margins": 60, "Cash generation": 15, "Balance sheet": 10}[name] for name in profile_dimension_values) / profile_weight
-                st.metric("Current Financial Profile Score", f"{profile_score:.0f}/100")
-                st.caption(f"Based on {len(profile_evidence)} reviewed current-period metric(s) for FY{profile_target[0] % 100:02d} Q{profile_target[1]}. Coverage: {profile_weight}/85 available profile weight. This is a current-condition indicator, not a growth/trend score.")
-                st.dataframe(pd.DataFrame(profile_evidence), use_container_width=True, hide_index=True)
-            else:
-                pending_profile = snapshot_all[
-                    snapshot_all["review_status"].fillna("Pending review").isin(["Pending review", "Pending"])
-                    & snapshot_all["metric"].apply(canonical_financial_metric).isin(list(profile_rules.keys()))
-                ] if not snapshot_all.empty else pd.DataFrame()
-                if not pending_profile.empty:
-                    st.info(f"{len(pending_profile)} potentially useful current-profile candidate(s) are awaiting review. Review them to make a current financial profile score available.")
-                else:
-                    st.info("A current financial profile score needs at least one reviewed margin, operating cash-flow or net-debt observation with a recognised reporting period. Revenue or PAT amounts alone are not enough to judge financial condition.")
-
-            st.divider()
-            st.subheader(f"{selected_snapshot_company} · Financial Trend Score")
-            st.caption("Uses reviewed or validated enrichment metrics and requires comparable historical periods. This is separate from the Current Financial Profile Score above, which can be calculated from one period.")
-
-            reviewed_history = snapshot_all[snapshot_all["review_status"].fillna("Pending review").isin(["Reviewed", "Validated"])].copy()
-            target_period = snapshot_period
-            if target_period == "All periods":
-                candidates = reviewed_history["reporting_period"].dropna().astype(str).tolist()
-                target_period = max(candidates) if candidates else None
-            target_key = _snapshot_period_key(target_period) if target_period else None
-
-            if reviewed_history.empty or target_key is None:
-                st.info("No reviewed enrichment metrics with a recognised reporting period are available for trend analysis yet. The Current Financial Profile Score above may still be available from a single period.")
-            else:
-                reviewed_history["_period_key"] = reviewed_history["reporting_period"].apply(_snapshot_period_key)
-                reviewed_history["normalized_value"] = pd.to_numeric(reviewed_history["normalized_value"], errors="coerce")
-                reviewed_history = reviewed_history.dropna(subset=["_period_key", "normalized_value"])
-                reviewed_history = reviewed_history[reviewed_history["_period_key"] <= target_key].copy()
-                metric_config = {
-                    "Revenue": ("Revenue", 20, True),
-                    "EBITDA": ("Profitability & margins", 25, True),
-                    "Profit after tax (PAT)": ("Profitability & margins", 25, True),
-                    "EBITDA margin": ("Profitability & margins", 25, True),
-                    "PAT margin": ("Profitability & margins", 25, True),
-                    "Gross margin": ("Profitability & margins", 25, True),
-                    "Operating cash flow": ("Operating cash flow", 20, True),
-                    "Net debt": ("Net debt trend", 15, False),
-                    "EPS": ("EPS trend", 10, True),
-                    "R&D expenditure": ("R&D context", 10, None),
-                }
-                reviewed_history["_canonical_metric"] = reviewed_history["metric"].apply(canonical_financial_metric)
-                dimension_scores = {}
-                enriched_comparisons = []
-                for metric_name, (dimension, weight, positive_direction) in metric_config.items():
-                    rows = reviewed_history[reviewed_history["_canonical_metric"] == metric_name].copy()
-                    rows = rows.sort_values(["created_at", "id"]).drop_duplicates(subset=["_period_key"], keep="last")
-                    values = {row["_period_key"]: row["normalized_value"] for _, row in rows.iterrows()}
-                    current = values.get(target_key)
-                    if current is None:
-                        continue
-
-                    # A financial health assessment combines absolute condition (where
-                    # meaningful) with direction of change. It is not just a growth score.
-                    level_score = None
-                    if metric_name == "EBITDA margin":
-                        level_score = 100 if current >= 20 else 70 if current >= 12 else 40 if current >= 6 else 15
-                    elif metric_name == "PAT margin":
-                        level_score = 100 if current >= 10 else 70 if current >= 5 else 40 if current >= 0 else 0
-                    elif metric_name == "Operating cash flow":
-                        level_score = 100 if current > 0 else 0
-                    elif metric_name == "Net debt":
-                        level_score = 70 if current <= 0 else 40
-                    if level_score is not None:
-                        dimension_scores.setdefault(dimension, []).append(level_score)
-                        enriched_comparisons.append({"Metric": metric_name, "Comparison": "Current level", "Change": f"{current:g}", "Trend score": f"{level_score}/100"})
-
-                    prev_q = (target_key[0] - 1, 4) if target_key[1] == 1 else (target_key[0], target_key[1] - 1)
-                    prev_y = (target_key[0] - 1, target_key[1])
-                    trend_scores = []
-                    for label, prior_key in (("QoQ", prev_q), ("YoY", prev_y)):
-                        prior = values.get(prior_key)
-                        if prior is None or prior == 0:
-                            continue
-                        change = (current - prior) / abs(prior) * 100
-                        if positive_direction is None:
-                            score = 50
-                        else:
-                            score = 50 if abs(change) <= 5 else (100 if (change > 0) == positive_direction else 0)
-                        trend_scores.append(score)
-                        enriched_comparisons.append({"Metric": metric_name, "Comparison": label, "Change": f"{change:+.1f}%", "Trend score": f"{score}/100"})
-                    if trend_scores:
-                        dimension_scores.setdefault(dimension, []).append(sum(trend_scores) / len(trend_scores))
-
-                weights = {"Revenue": 20, "Profitability & margins": 25, "Operating cash flow": 20, "Net debt trend": 15, "EPS trend": 10, "R&D context": 10}
-                available_weight = sum(weights[name] for name in dimension_scores)
-                if available_weight < 40:
-                    st.info("Not enough reviewed trend or financial-condition data to calculate an updated Financial Health Score. Review more metrics or add comparable periods. The initial upload-stage score remains available above.")
-                else:
-                    dimension_values = {name: sum(values) / len(values) for name, values in dimension_scores.items()}
-                    updated_score = sum(dimension_values[name] * weights[name] for name in dimension_values) / available_weight
-                    updated_label = "Strong financial health" if updated_score >= 80 else "Good financial health · some watchpoints" if updated_score >= 65 else "Average / mixed financial health" if updated_score >= 40 else "Weak financial health"
-                    score_delta = f"{updated_score - preliminary_score:+.0f} points vs initial" if preliminary_score is not None else updated_label
-                    st.metric("Updated Financial Health Score", f"{updated_score:.0f}/100", delta=score_delta)
-                    st.caption(f"Reviewed financial-condition and trend coverage: {available_weight}% of weighted dimensions for {target_period}. Missing dimensions are excluded and available weights are rescaled.")
-                    if enriched_comparisons:
-                        st.dataframe(pd.DataFrame(enriched_comparisons), use_container_width=True, hide_index=True)
-                    st.dataframe(pd.DataFrame([{"Financial health dimension": name, "Score": f"{value:.0f}/100"} for name, value in dimension_values.items()]), use_container_width=True, hide_index=True)
-                    st.caption("The score combines trend direction with absolute margin/cash-flow condition where meaningful. It is an experimental analytical indicator, not an investment recommendation. Confirm units and source context.")
-
-
+                    pending_ids = pending["id"].astype(int).tolist()
+                    selected_id = st.selectbox(
+                        "Metric to review", pending_ids,
+                        format_func=lambda x: f"{pending.loc[pending['id']==x, '_canonical'].iloc[0]} · {pending.loc[pending['id']==x, '_display_value'].iloc[0]} {pending.loc[pending['id']==x, '_unit'].iloc[0]}",
+                        key="snapshot_review_candidate"
+                    )
+                    candidate = pending[pending["id"] == selected_id].iloc[0]
+                    st.write(f"**{candidate['_canonical']}** · **{candidate['_display_value']} {candidate['_unit']}**")
+                    st.caption(f"Period: {candidate.get('reporting_period') or 'Not identified'} · Source: {candidate.get('source_name') or 'Not identified'} · Confidence: {metric_confidence_score(candidate)}/100")
+                    if candidate.get("source_type") == "User URL":
+                        st.warning("External URL content has not been independently verified.")
+                        if candidate.get("source_url"):
+                            st.markdown(f"[Open original URL]({candidate['source_url']})")
+                    c1, c2, c3 = st.columns(3)
+                    with c1:
+                        if st.button("Mark reviewed", key="accept_metric_candidate"):
+                            with db() as conn:
+                                conn.execute("UPDATE enrichment_metrics SET review_status='Reviewed', classification='User reviewed' WHERE id=?", (int(selected_id),))
+                            st.rerun()
+                    with c2:
+                        if st.button("Validate", key="validate_metric_candidate"):
+                            with db() as conn:
+                                conn.execute("UPDATE enrichment_metrics SET review_status='Validated', classification='User validated' WHERE id=?", (int(selected_id),))
+                            st.rerun()
+                    with c3:
+                        if st.button("Reject", key="reject_metric_candidate"):
+                            with db() as conn:
+                                conn.execute("UPDATE enrichment_metrics SET review_status='Rejected', classification='Rejected candidate' WHERE id=?", (int(selected_id),))
+                            st.rerun()
+        if not company_docs.empty:
+            st.caption(f"{len(company_docs)} uploaded source document(s) are associated with this company.")
 
 elif page == "Upload Documents":
     st.header("Build a document collection")
