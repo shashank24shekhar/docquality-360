@@ -1178,19 +1178,78 @@ elif page == "Company Snapshot":
         docs_view = company_docs if snapshot_period == "All periods" else company_docs[company_docs["period"].astype(str) == snapshot_period]
 
         preliminary_score = None
-        if not docs_view.empty:
-            st.subheader("Uploaded financial data")
-            st.caption("Upload-stage values are extraction candidates. Only reviewed or validated financial observations contribute to the Financial Health Score.")
+        st.subheader("Initial Financial Health Score")
+        st.caption("Calculated automatically from Revenue and PAT values captured during upload. Enrichment adds more reviewed metrics and can refine this same assessment.")
+        if not company_docs.empty:
+            def _snapshot_period_key(value):
+                match = re.search(r"FY\s*(\d{2,4})\s*[- ]?\s*Q([1-4])|Q([1-4])\s*[- ]?\s*FY\s*(\d{2,4})", str(value), re.I)
+                if not match:
+                    return None
+                if match.group(1):
+                    fy, quarter = int(match.group(1)), int(match.group(2))
+                else:
+                    quarter, fy = int(match.group(3)), int(match.group(4))
+                return (fy if fy >= 100 else 2000 + fy, quarter)
+
             upload_rows = []
-            for _, doc in docs_view.iterrows():
+            for _, doc in company_docs.iterrows():
+                period_text = str(doc.get("period") or "Not detected")
+                period_key = _snapshot_period_key(period_text)
+                if period_key is None:
+                    continue
                 for metric_name, field_name in (("Revenue", "revenue"), ("Profit after tax (PAT)", "pat")):
                     raw_value = doc.get(field_name)
                     if pd.notna(raw_value) and str(raw_value).strip() not in ("", "Not detected", "None"):
-                        upload_rows.append({"Metric": metric_name, "Extracted value": str(raw_value), "Period": str(doc.get("period") or "Not detected"), "Source document": str(doc.get("filename") or "")})
+                        number = re.search(r"-?\d[\d,]*(?:\.\d+)?", str(raw_value))
+                        if number:
+                            upload_rows.append({
+                                "Metric": metric_name,
+                                "Extracted value": str(raw_value),
+                                "Period": period_text,
+                                "_period_key": period_key,
+                                "_numeric": float(number.group(0).replace(",", "")),
+                                "_doc_id": int(doc.get("id", 0) or 0),
+                                "Source document": str(doc.get("filename") or ""),
+                            })
+
             if upload_rows:
-                st.dataframe(pd.DataFrame(upload_rows), use_container_width=True, hide_index=True)
+                upload_df = pd.DataFrame(upload_rows)
+                display_upload = upload_df if snapshot_period == "All periods" else upload_df[upload_df["_period_key"] == _snapshot_period_key(snapshot_period)]
+                if not display_upload.empty:
+                    st.dataframe(display_upload[["Metric", "Extracted value", "Period", "Source document"]], use_container_width=True, hide_index=True)
+
+                target_key = _snapshot_period_key(snapshot_period) if snapshot_period != "All periods" else (max(upload_df["_period_key"].tolist()) if not upload_df.empty else None)
+                comparisons = []
+                if target_key is not None:
+                    for metric_name in ("Revenue", "Profit after tax (PAT)"):
+                        metric_rows = upload_df[upload_df["Metric"] == metric_name].sort_values("_doc_id").drop_duplicates(subset=["_period_key"], keep="last")
+                        values = {row["_period_key"]: row["_numeric"] for _, row in metric_rows.iterrows()}
+                        current = values.get(target_key)
+                        if current is None:
+                            continue
+                        prev_q = (target_key[0] - 1, 4) if target_key[1] == 1 else (target_key[0], target_key[1] - 1)
+                        prev_y = (target_key[0] - 1, target_key[1])
+                        for label, prior_key in (("QoQ", prev_q), ("YoY", prev_y)):
+                            prior = values.get(prior_key)
+                            if prior is None or prior == 0:
+                                continue
+                            change = (current - prior) / abs(prior) * 100
+                            # Directional trend score; flat within 5% is neutral.
+                            score = 50 if abs(change) <= 5 else (100 if change > 0 else 0)
+                            comparisons.append({"Metric": metric_name, "Comparison": label, "Change": f"{change:+.1f}%", "_score": score})
+
+                if comparisons:
+                    preliminary_score = sum(row["_score"] for row in comparisons) / len(comparisons)
+                    initial_label = "Strong financial health" if preliminary_score >= 80 else "Good financial health · some watchpoints" if preliminary_score >= 65 else "Average / mixed financial health" if preliminary_score >= 40 else "Weak financial health"
+                    st.metric("Initial Financial Health Score", f"{preliminary_score:.0f}/100", delta=initial_label)
+                    st.caption(f"Based on {len(comparisons)} available Revenue/PAT comparisons for {snapshot_period if snapshot_period != 'All periods' else 'the latest available quarter'}.")
+                    st.dataframe(pd.DataFrame(comparisons)[["Metric", "Comparison", "Change"]], use_container_width=True, hide_index=True)
+                else:
+                    st.info("Not enough trend data available to calculate an initial Financial Health Score. A previous quarter or comparable prior-year quarter is required.")
             else:
-                st.info("No upload-stage Revenue or PAT values were captured for this period.")
+                st.info("Documents are available, but upload-stage extraction did not capture usable Revenue or PAT values.")
+        else:
+            st.info("No uploaded documents are available for this company yet.")
 
         st.divider()
         st.subheader("Enriched and reviewed financial information")
@@ -1275,36 +1334,25 @@ elif page == "Company Snapshot":
                 st.success("No pending candidates for this selection.")
 
             st.divider()
-            st.subheader(f"{selected_snapshot_company} · Financial Health Score")
-            st.caption("Uses reviewed or validated financial observations for the selected quarter, with prior-quarter and prior-year comparisons wherever available. Unreviewed external URL claims are excluded. This is not an investment recommendation.")
+            st.subheader(f"{selected_snapshot_company} · Updated Financial Health Score")
+            st.caption("Uses reviewed or validated enrichment metrics, with QoQ and YoY comparisons wherever available. This updates and broadens the initial assessment; it does not replace the source data.")
 
             reviewed_history = snapshot_all[snapshot_all["review_status"].fillna("Pending review").isin(["Reviewed", "Validated"])].copy()
             target_period = snapshot_period
             if target_period == "All periods":
                 candidates = reviewed_history["reporting_period"].dropna().astype(str).tolist()
                 target_period = max(candidates) if candidates else None
-
-            def _snapshot_period_key(value):
-                match = re.search(r"FY\s*(\d{2,4})\s*[- ]?\s*Q([1-4])|Q([1-4])\s*[- ]?\s*FY\s*(\d{2,4})", str(value), re.I)
-                if not match:
-                    return None
-                if match.group(1):
-                    fy, quarter = int(match.group(1)), int(match.group(2))
-                else:
-                    quarter, fy = int(match.group(3)), int(match.group(4))
-                return (fy if fy >= 100 else 2000 + fy, quarter)
-
             target_key = _snapshot_period_key(target_period) if target_period else None
+
             if reviewed_history.empty or target_key is None:
-                st.info("Not enough data to assess financial health for this reporting period. Reviewed financial metrics with an identifiable quarter are required.")
+                st.info("No reviewed enrichment metrics are available yet. The Initial Financial Health Score above remains available; run Enrichment Centre and review additional metrics to refine it.")
             else:
                 reviewed_history["_period_key"] = reviewed_history["reporting_period"].apply(_snapshot_period_key)
                 reviewed_history["normalized_value"] = pd.to_numeric(reviewed_history["normalized_value"], errors="coerce")
                 reviewed_history = reviewed_history.dropna(subset=["_period_key", "normalized_value"])
                 reviewed_history = reviewed_history[reviewed_history["_period_key"] <= target_key].copy()
-
                 metric_config = {
-                    "Revenue": ("Revenue growth", 20, True),
+                    "Revenue": ("Revenue", 20, True),
                     "EBITDA": ("Profitability & margins", 25, True),
                     "Profit after tax (PAT)": ("Profitability & margins", 25, True),
                     "EBITDA margin": ("Profitability & margins", 25, True),
@@ -1313,58 +1361,46 @@ elif page == "Company Snapshot":
                     "Operating cash flow": ("Operating cash flow", 20, True),
                     "Net debt": ("Net debt trend", 15, False),
                     "EPS": ("EPS trend", 10, True),
-                    "R&D expenditure": ("R&D / investment context", 10, None),
+                    "R&D expenditure": ("R&D context", 10, None),
                 }
                 dimension_scores = {}
-                comparison_rows = []
+                enriched_comparisons = []
                 for metric_name, (dimension, weight, positive_direction) in metric_config.items():
                     rows = reviewed_history[reviewed_history["metric"] == metric_name].copy()
                     rows = rows.sort_values("created_at").drop_duplicates(subset=["_period_key"], keep="last")
                     values = {row["_period_key"]: row["normalized_value"] for _, row in rows.iterrows()}
-                    current_value = values.get(target_key)
-                    if current_value is None:
+                    current = values.get(target_key)
+                    if current is None:
                         continue
-                    prior_q = (target_key[0] - 1, 4) if target_key[1] == 1 else (target_key[0], target_key[1] - 1)
-                    prior_y = (target_key[0] - 1, target_key[1])
-                    metric_scores = []
-                    for comparison, prior_key in (("QoQ", prior_q), ("YoY", prior_y)):
-                        prior_value = values.get(prior_key)
-                        if prior_value is None or prior_value == 0:
+                    prev_q = (target_key[0] - 1, 4) if target_key[1] == 1 else (target_key[0], target_key[1] - 1)
+                    prev_y = (target_key[0] - 1, target_key[1])
+                    scores = []
+                    for label, prior_key in (("QoQ", prev_q), ("YoY", prev_y)):
+                        prior = values.get(prior_key)
+                        if prior is None or prior == 0:
                             continue
-                        change = (current_value - prior_value) / abs(prior_value) * 100
-                        if positive_direction is None or abs(change) <= 5:
-                            score = 50
-                        elif (change > 0) == positive_direction:
-                            score = 100
-                        else:
-                            score = 0
-                        metric_scores.append(score)
-                        comparison_rows.append({"Metric": metric_name, "Comparison": comparison, "Change": f"{change:+.1f}%", "Trend score": f"{score}/100"})
-                    if metric_scores:
-                        dimension_scores.setdefault(dimension, []).append((sum(metric_scores) / len(metric_scores), weight))
+                        change = (current - prior) / abs(prior) * 100
+                        score = 50 if positive_direction is None or abs(change) <= 5 else (100 if (change > 0) == positive_direction else 0)
+                        scores.append(score)
+                        enriched_comparisons.append({"Metric": metric_name, "Comparison": label, "Change": f"{change:+.1f}%", "Trend score": f"{score}/100"})
+                    if scores:
+                        dimension_scores.setdefault(dimension, []).append(sum(scores) / len(scores))
 
-                effective_weights = {name: max(weight for _, weight in scores) for name, scores in dimension_scores.items()}
-                available_weight = sum(effective_weights.values())
+                weights = {"Revenue": 20, "Profitability & margins": 25, "Operating cash flow": 20, "Net debt trend": 15, "EPS trend": 10, "R&D context": 10}
+                available_weight = sum(weights[name] for name in dimension_scores)
                 if available_weight < 40:
-                    st.info("Not enough trend data to assess financial health. More reviewed metrics with prior-quarter or prior-year comparisons are needed.")
+                    st.info("Not enough reviewed trend data to calculate an updated Financial Health Score. The initial upload-stage score remains available above.")
                 else:
-                    dimension_values = {name: sum(score for score, _ in scores) / len(scores) for name, scores in dimension_scores.items()}
-                    financial_health_score = sum(dimension_values[name] * effective_weights[name] for name in dimension_values) / available_weight
-                    if financial_health_score >= 80:
-                        health_label = "Strong financial health"
-                    elif financial_health_score >= 65:
-                        health_label = "Good financial health · some watchpoints"
-                    elif financial_health_score >= 40:
-                        health_label = "Average / mixed financial health"
-                    else:
-                        health_label = "Weak financial health"
-                    st.metric("Financial Health Score", f"{financial_health_score:.0f}/100", delta=health_label)
-                    st.caption(f"Assessment for {target_period}. {len(dimension_values)} financial dimensions contribute; unavailable dimensions are excluded and remaining weights rescaled.")
-                    if comparison_rows:
-                        st.markdown("**Comparisons contributing to the score**")
-                        st.dataframe(pd.DataFrame(comparison_rows), use_container_width=True, hide_index=True)
+                    dimension_values = {name: sum(values) / len(values) for name, values in dimension_scores.items()}
+                    updated_score = sum(dimension_values[name] * weights[name] for name in dimension_values) / available_weight
+                    updated_label = "Strong financial health" if updated_score >= 80 else "Good financial health · some watchpoints" if updated_score >= 65 else "Average / mixed financial health" if updated_score >= 40 else "Weak financial health"
+                    score_delta = f"{updated_score - preliminary_score:+.0f} points vs initial" if preliminary_score is not None else None
+                    st.metric("Updated Financial Health Score", f"{updated_score:.0f}/100", delta=score_delta or updated_label)
+                    st.caption(f"Reviewed trend coverage: {available_weight}% of weighted dimensions for {target_period}. Missing dimensions are excluded and available weights are rescaled.")
+                    if enriched_comparisons:
+                        st.dataframe(pd.DataFrame(enriched_comparisons), use_container_width=True, hide_index=True)
                     st.dataframe(pd.DataFrame([{"Financial health dimension": name, "Score": f"{value:.0f}/100"} for name, value in dimension_values.items()]), use_container_width=True, hide_index=True)
-                    st.caption("R&D expenditure is contextual and is not automatically treated as positive or negative. This is an experimental trend-based score; consider absolute financial levels and business context too.")
+                    st.caption("R&D expenditure is contextual and is not automatically treated as positive or negative. This is an experimental trend-based score; review the underlying figures and business context.")
 
 
 elif page == "Upload Documents":
