@@ -2036,6 +2036,11 @@ elif page == "Enrichment Centre":
                     additional_batch_name or default_batch_name,
                     progress_callback=update_enrichment_upload_progress,
                 )
+                with db() as conn:
+                    conn.execute(
+                        "UPDATE documents SET source_origin='Enrichment Centre PDF' WHERE batch_id=?",
+                        (batch_id,)
+                    )
                 added = sum(1 for _, result in outcomes if result.get("outcome") in ("Good", "Average", "Poor"))
                 st.session_state["enrichment_upload_result"] = {
                     "batch_id": batch_id,
