@@ -896,16 +896,29 @@ def _number_and_unit(text, start, end):
     currency_token = (match.group("currency") or "").lower()
     currency = "INR" if currency_token in ("₹", "rs", "rs.", "inr") else ("USD" if currency_token in ("$", "usd") else None)
 
-    # Infer a declared table scale only from explicit nearby wording.
+    # Infer a declared table scale from nearby wording first.
     if not unit:
         declared = re.search(
-            r"(?:amounts?\s+in|figures?\s+in|\(?in\s+|₹\s*in\s*|rs\.?\s*in\s*|inr\s+in\s*)"
-            r"(crores?|cr\.?|lakhs?|lacs?|millions?|mn|billions?|bn|thousands?)",
+            r"(?:amounts?\\s+in|figures?\\s+in|\\(?in\\s+|₹\\s*in\\s*|rs\\.?\\s*in\\s*|inr\\s+in\\s*)"
+            r"(crores?|cr\\.?|lakhs?|lacs?|millions?|mn|billions?|bn|thousands?)",
             context, re.I
         )
         if declared:
             unit = declared.group(1).lower().rstrip(".")
-            currency = currency or ("INR" if re.search(r"(₹|rs\.?|inr)", context, re.I) else None)
+            currency = currency or ("INR" if re.search(r"(₹|rs\\.?|inr)", context, re.I) else None)
+
+    # PDF text order can separate a table heading from its rows. As a fallback,
+    # use a document-wide scale only when exactly one explicit scale is declared.
+    if not unit:
+        declarations = re.findall(
+            r"(?:amounts?\\s+in|figures?\\s+in|\\(?in\\s+|₹\\s*in\\s*|rs\\.?\\s*in\\s*|inr\\s+in\\s*)"
+            r"(crores?|cr\\.?|lakhs?|lacs?|millions?|mn|billions?|bn|thousands?)",
+            text or "", re.I
+        )
+        declared_units = {x.lower().rstrip(".") for x in declarations}
+        if len(declared_units) == 1:
+            unit = next(iter(declared_units))
+            currency = currency or ("INR" if re.search(r"(₹|rs\\.?|inr)", text or "", re.I) else None)
 
     scale = {"crore":1,"crores":1,"cr":1,"lakh":0.01,"lakhs":0.01,"lac":0.01,"lacs":0.01,
              "million":0.1,"millions":0.1,"mn":0.1,"billion":10,"billions":10,"bn":10,
