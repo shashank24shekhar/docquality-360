@@ -1178,6 +1178,7 @@ elif page == "Company Snapshot":
         docs_view = company_docs if snapshot_period == "All periods" else company_docs[company_docs["period"].astype(str) == snapshot_period]
 
         # Stage 1: preliminary assessment from the document extraction already performed at upload.
+        preliminary_score = None
         st.subheader("Preliminary company performance")
         st.caption("Uses Revenue and PAT candidates captured during document upload. These are unreviewed extraction candidates, not verified financial statements.")
         if not docs_view.empty:
@@ -1365,7 +1366,8 @@ elif page == "Company Snapshot":
                     else:
                         label = "Weak financial performance"
                         explanation = "Multiple reviewed indicators point to sustained financial or operating deterioration."
-                    st.metric("Company performance score", f"{performance_score:.0f}/100", label)
+                    score_delta = f"{performance_score - preliminary_score:+.0f} points vs preliminary" if preliminary_score is not None else None
+                    st.metric("Enriched company performance score", f"{performance_score:.0f}/100", delta=score_delta, help=label)
                     st.write(f"**Assessment: {label}**")
                     st.write(explanation)
                     st.caption(f"Assessment coverage: {available_weight}% of weighted dimensions. Missing dimensions are excluded and available weights are proportionally rescaled.")
