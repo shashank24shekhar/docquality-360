@@ -527,6 +527,19 @@ def save_deep_search_candidates(findings):
             (run_id,company_label,"PDF Deep Search","Deep Search",None,status,message,inserted,created_at))
     return inserted
 
+def _snapshot_period_key(period):
+    """Sort fiscal periods chronologically; unknown labels sort below known periods."""
+    value = re.sub(r"\\s+", " ", str(period or "").strip().upper())
+    match = re.search(r"FY\\s*(\\d{2,4})(?:\\s*Q([1-4]))?", value)
+    if not match:
+        return (0, 0)
+    year = int(match.group(1))
+    if year >= 2000:
+        year = year % 100
+    quarter = int(match.group(2) or 0)
+    return (year, quarter)
+
+
 def canonical_financial_metric(name):
     """Map source-specific labels to stable metric families without losing source labels."""
     value = re.sub(r"\s+", " ", str(name or "").strip().lower())
