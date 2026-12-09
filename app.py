@@ -350,6 +350,43 @@ def init_db():
                 FOREIGN KEY(metric_id) REFERENCES enrichment_metrics(id)
             )
         """)
+        # Backfill stable fact/source identities and collapse historical duplicates.
+        historical = conn.execute("SELECT * FROM enrichment_metrics ORDER BY id").fetchall()
+        canonical_by_hash = {}
+        for old in historical:
+            fact_hash = _financial_content_hash(
+                old["company"], old["metric"], old["reported_value"], old["normalized_value"],
+                old["normalized_unit"], old["currency"], old["reporting_period"]
+            )
+            source_id = _financial_source_identifier(
+                source_document_id=old["source_document_id"], source_url=old["source_url"],
+                source_name=old["source_name"], source_type=old["source_type"]
+            )
+            keep_id = canonical_by_hash.get(fact_hash)
+            if keep_id is None:
+                canonical_by_hash[fact_hash] = int(old["id"])
+                keep_id = int(old["id"])
+                conn.execute(
+                    "UPDATE enrichment_metrics SET content_hash=?, source_identifier=? WHERE id=?",
+                    (fact_hash, source_id, keep_id)
+                )
+            else:
+                # Preserve the strongest review state on the surviving fact.
+                statuses = {"Pending review": 0, "Reviewed": 1, "Validated": 2, "Rejected": -1}
+                current = conn.execute("SELECT review_status FROM enrichment_metrics WHERE id=?", (keep_id,)).fetchone()
+                old_status = old["review_status"] or "Pending review"
+                current_status = (current["review_status"] if current else None) or "Pending review"
+                if statuses.get(old_status, 0) > statuses.get(current_status, 0):
+                    conn.execute("UPDATE enrichment_metrics SET review_status=? WHERE id=?", (old_status, keep_id))
+            conn.execute("""INSERT OR IGNORE INTO enrichment_metric_sources(
+                metric_id,source_identifier,source_type,source_name,source_url,
+                source_document_id,evidence,created_at
+            ) VALUES(?,?,?,?,?,?,?,?)""",
+            (keep_id,source_id,old["source_type"],old["source_name"],old["source_url"],
+             old["source_document_id"],old["evidence"],old["created_at"]))
+            if int(old["id"]) != keep_id:
+                conn.execute("DELETE FROM enrichment_metrics WHERE id=?", (int(old["id"]),))
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_enrichment_content_hash ON enrichment_metrics(content_hash)")
         conn.execute("UPDATE enrichment_metrics SET review_status='Pending review' WHERE review_status IS NULL OR review_status=''")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_enrichment_company ON enrichment_metrics(company)")
         conn.execute("""
@@ -468,22 +505,16 @@ def deep_search_financial_documents(documents):
 
 
 def save_deep_search_candidates(findings):
-    """Persist deep-search findings as unreviewed metric candidates for all workspace views."""
+    """Persist deep-search findings with the same fact/source deduplication as enrichment."""
     if findings is None or findings.empty:
         return 0
     run_id = "DS-" + datetime.now().strftime("%y%m%d-%H%M%S-%f")
     created_at = datetime.now().isoformat(timespec="seconds")
-    saved = 0
+    inserted = 0
+    merged = 0
     with db() as conn:
         companies = sorted(findings["Company"].dropna().astype(str).unique().tolist())
         company_label = ", ".join(companies)[:200]
-        conn.execute(
-            """INSERT INTO enrichment_runs
-               (run_id, company, source_type, source_name, source_url, status, message, metrics_found, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (run_id, company_label, "PDF Deep Search", "Deep Search", None, "Completed",
-             "Deep-search findings saved as pending-review candidates.", 0, created_at),
-        )
         for _, row in findings.iterrows():
             raw_value = str(row.get("Value candidate") or "")
             number = re.search(r"-?\d[\d,]*(?:\.\d+)?", raw_value)
@@ -494,30 +525,42 @@ def save_deep_search_candidates(findings):
             unit = unit_match.group(1).lower() if unit_match else ""
             period = str(row.get("Inferred period") or row.get("Document period") or "Not detected")
             source_doc_id = int(row.get("Source document ID", 0) or 0) or None
+            source_name = str(row.get("Document") or "")
             evidence = f"Page {row.get('Page')}: {row.get('Evidence', '')}"
-            duplicate = conn.execute(
-                """SELECT id FROM enrichment_metrics
-                   WHERE company=? AND metric=? AND reporting_period=? AND source_document_id=?
-                     AND source_type='PDF Deep Search' AND evidence=? LIMIT 1""",
-                (str(row.get("Company") or ""), str(row.get("Metric candidate") or ""), period, source_doc_id, evidence),
-            ).fetchone()
-            if duplicate:
-                continue
-            conn.execute(
-                """INSERT INTO enrichment_metrics
-                   (run_id, company, metric, reported_value, normalized_value, normalized_unit,
-                    currency, reporting_period, classification, source_type, source_name,
-                    source_url, source_document_id, evidence, confidence, created_at, review_status)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (run_id, str(row.get("Company") or ""), str(row.get("Metric candidate") or ""),
-                 raw_value, normalized_value, unit, "INR" if re.search(r"(₹|Rs\.?|INR)", raw_value, re.I) else None,
-                 period, "Financial metric candidate", "PDF Deep Search", str(row.get("Document") or ""),
-                 None, source_doc_id, evidence, "Medium", created_at, "Pending review"),
+            company = str(row.get("Company") or "")
+            metric = str(row.get("Metric candidate") or "")
+            currency = "INR" if re.search(r"(₹|Rs\.?|INR)", raw_value, re.I) else None
+            fact_hash = _financial_content_hash(company, metric, raw_value, normalized_value, unit, currency, period)
+            source_id = _financial_source_identifier(
+                source_document_id=source_doc_id, source_name=source_name, source_type="PDF Deep Search"
             )
-            saved += 1
-        conn.execute("UPDATE enrichment_runs SET metrics_found=? WHERE run_id=?", (saved, run_id))
-    return saved
-
+            existing = conn.execute("SELECT id FROM enrichment_metrics WHERE content_hash=? LIMIT 1", (fact_hash,)).fetchone()
+            if existing:
+                metric_id = int(existing["id"])
+                merged += 1
+            else:
+                cur = conn.execute("""INSERT INTO enrichment_metrics(
+                    run_id,company,metric,reported_value,normalized_value,normalized_unit,currency,
+                    reporting_period,classification,source_type,source_name,source_url,
+                    source_document_id,evidence,confidence,created_at,review_status,content_hash,source_identifier
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (run_id,company,metric,raw_value,normalized_value,unit,currency,period,
+                 "Financial metric candidate","PDF Deep Search",source_name,None,source_doc_id,
+                 evidence,"Medium",created_at,"Pending review",fact_hash,source_id))
+                metric_id = int(cur.lastrowid)
+                inserted += 1
+            conn.execute("""INSERT OR IGNORE INTO enrichment_metric_sources(
+                metric_id,source_identifier,source_type,source_name,source_url,
+                source_document_id,evidence,created_at
+            ) VALUES(?,?,?,?,?,?,?,?)""",
+            (metric_id,source_id,"PDF Deep Search",source_name,None,source_doc_id,evidence,created_at))
+        status = "Completed" if inserted or merged else "No metrics detected"
+        message = f"{inserted} unique fact(s) added; {merged} duplicate finding(s) linked to existing facts."
+        conn.execute("""INSERT INTO enrichment_runs
+            (run_id,company,source_type,source_name,source_url,status,message,metrics_found,created_at)
+            VALUES(?,?,?,?,?,?,?,?,?)""",
+            (run_id,company_label,"PDF Deep Search","Deep Search",None,status,message,inserted,created_at))
+    return inserted
 
 def canonical_financial_metric(name):
     """Map source-specific labels to stable metric families without losing source labels."""
