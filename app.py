@@ -873,17 +873,29 @@ FINANCIAL_URL_HINTS = (
 )
 
 def _number_and_unit(text, start, end):
-    # Include nearby table headers/footnotes because Indian financial statements
-    # frequently declare the scale once (e.g. "₹ in lakhs") rather than per row.
-    context = text[max(0, start-700):min(len(text), end+700)]
-    snippet = text[start:min(len(text), end+260)]
-    match = re.search(
-        r"(?P<currency>₹|rs\.?|inr|usd|\$)?\s*(?P<number>\(?-?\d[\d,]*(?:\.\d+)?\)?)\s*(?P<unit>%|crores?|cr\.?|lakhs?|lacs?|millions?|mn|billions?|bn|thousands?)?",
+    """Parse a value and only assign currency/scale when explicitly supported nearby.
+
+    A document-wide USD/INR mention must never be attached to an unrelated row.
+    Table-level declarations are accepted only from a short local window around
+    the metric, and currency must be explicit before monetary normalization.
+    """
+    source = text or ""
+    # Keep the declaration window local; wide windows can cross into another table.
+    context_start = max(0, start - 320)
+    context_end = min(len(source), end + 100)
+    context = source[context_start:context_end]
+    snippet = source[start:min(len(source), end + 260)]
+
+    number_match = re.search(
+        r"(?P<currency>₹|rs\.?|inr|usd|\$)?\s*"
+        r"(?P<number>\(?-?\d[\d,]*(?:\.\d+)?\)?)\s*"
+        r"(?P<unit>%|crores?|cr\.?|lakhs?|lacs?|millions?|mn|billions?|bn|thousands?)?",
         snippet, re.I
     )
-    if not match:
+    if not number_match:
         return None
-    raw_num = match.group("number").replace(",", "")
+
+    raw_num = number_match.group("number").replace(",", "")
     negative = raw_num.startswith("(") and raw_num.endswith(")")
     try:
         value = abs(float(raw_num.strip("()")))
@@ -892,44 +904,75 @@ def _number_and_unit(text, start, end):
     if negative:
         value = -value
 
-    unit = (match.group("unit") or "").lower().rstrip(".")
-    currency_token = (match.group("currency") or "").lower()
-    currency = "INR" if currency_token in ("₹", "rs", "rs.", "inr") else ("USD" if currency_token in ("$", "usd") else None)
+    unit_token = (number_match.group("unit") or "").lower().rstrip(".")
+    currency_token = (number_match.group("currency") or "").lower()
+    currency = (
+        "INR" if currency_token in ("₹", "rs", "rs.", "inr")
+        else "USD" if currency_token in ("$", "usd")
+        else None
+    )
 
-    # Infer a declared table scale from nearby wording first.
-    if not unit:
-        declared = re.search(
-            r"(?:amounts?\\s+in|figures?\\s+in|\\(?in\\s+|₹\\s*in\\s*|rs\\.?\\s*in\\s*|inr\\s+in\\s*)"
-            r"(crores?|cr\\.?|lakhs?|lacs?|millions?|mn|billions?|bn|thousands?)",
-            context, re.I
-        )
-        if declared:
-            unit = declared.group(1).lower().rstrip(".")
-            currency = currency or ("INR" if re.search(r"(₹|rs\\.?|inr)", context, re.I) else None)
+    # Only accept a table declaration when currency and scale are stated together.
+    # Examples: "₹ in lakhs", "Amounts in INR crore", "USD million".
+    declaration_pattern = (
+        r"(?:(?:amounts?|figures?|values?)\s+in\s+|"
+        r"\bin\s+)?"
+        r"(?P<currency>₹|rs\.?|inr|usd|\$)\s*"
+        r"(?:in\s+)?"
+        r"(?P<scale>crores?|cr\.?|lakhs?|lacs?|millions?|mn|billions?|bn|thousands?)"
+    )
+    declarations = list(re.finditer(declaration_pattern, context, re.I))
+    declared_currency = None
+    declared_scale = None
+    if declarations:
+        # Use a declaration only if the local window contains one unambiguous pair.
+        pairs = {
+            (
+                "INR" if m.group("currency").lower() in ("₹", "rs", "rs.", "inr") else "USD",
+                m.group("scale").lower().rstrip("."),
+            )
+            for m in declarations
+        }
+        if len(pairs) == 1:
+            declared_currency, declared_scale = next(iter(pairs))
 
-    # PDF text order can separate a table heading from its rows. As a fallback,
-    # use a document-wide scale only when exactly one explicit scale is declared.
-    if not unit:
-        declarations = re.findall(
-            r"(?:amounts?\\s+in|figures?\\s+in|\\(?in\\s+|₹\\s*in\\s*|rs\\.?\\s*in\\s*|inr\\s+in\\s*)"
-            r"(crores?|cr\\.?|lakhs?|lacs?|millions?|mn|billions?|bn|thousands?)",
-            text or "", re.I
-        )
-        declared_units = {x.lower().rstrip(".") for x in declarations}
-        if len(declared_units) == 1:
-            unit = next(iter(declared_units))
-            currency = currency or ("INR" if re.search(r"(₹|rs\\.?|inr)", text or "", re.I) else None)
+    if not unit_token and declared_scale:
+        unit_token = declared_scale
+    if not currency and declared_currency and declared_scale and unit_token == declared_scale:
+        currency = declared_currency
 
-    scale = {"crore":1,"crores":1,"cr":1,"lakh":0.01,"lakhs":0.01,"lac":0.01,"lacs":0.01,
-             "million":0.1,"millions":0.1,"mn":0.1,"billion":10,"billions":10,"bn":10,
-             "thousand":0.0001,"thousands":0.0001}.get(unit)
-    if scale is not None and currency == "INR":
-        return raw_num, value*scale, "INR crore", currency
-    if unit == "%":
+    if unit_token == "%":
         return raw_num, value, "%", currency
-    if scale is not None and currency == "USD":
-        return raw_num, value*scale, "USD million", currency
-    return raw_num, None, unit or "Unit not identified", currency
+
+    if not unit_token:
+        return raw_num, None, "Unit not identified", currency
+
+    # Do not infer a currency from unrelated mentions elsewhere in the PDF.
+    if currency == "INR":
+        scale = {
+            "crore": 1, "crores": 1, "cr": 1,
+            "lakh": 0.01, "lakhs": 0.01, "lac": 0.01, "lacs": 0.01,
+            "million": 0.1, "millions": 0.1, "mn": 0.1,
+            "billion": 100, "billions": 100, "bn": 100,
+            "thousand": 0.0001, "thousands": 0.0001,
+        }.get(unit_token)
+        if scale is not None:
+            return raw_num, value * scale, "INR crore", currency
+
+    if currency == "USD":
+        scale = {
+            "million": 1, "millions": 1, "mn": 1,
+            "billion": 1000, "billions": 1000, "bn": 1000,
+            "thousand": 0.001, "thousands": 0.001,
+            "crore": 10, "crores": 10, "cr": 10,
+            "lakh": 0.1, "lakhs": 0.1, "lac": 0.1, "lacs": 0.1,
+        }.get(unit_token)
+        if scale is not None:
+            return raw_num, value * scale, "USD million", currency
+
+    # Scale is visible, but currency is not established: preserve it without
+    # converting or labelling it as USD/INR.
+    return raw_num, None, f"{unit_token} (currency not identified)", currency
 
 def extract_financial_candidates(text, company, period, source_type, source_name, source_url=None, source_document_id=None):
     rows = []
