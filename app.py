@@ -1177,121 +1177,20 @@ elif page == "Company Snapshot":
         snapshot = snapshot_all if snapshot_period == "All periods" else snapshot_all[snapshot_all["reporting_period"] == snapshot_period]
         docs_view = company_docs if snapshot_period == "All periods" else company_docs[company_docs["period"].astype(str) == snapshot_period]
 
-        # Stage 1: preliminary assessment from the document extraction already performed at upload.
         preliminary_score = None
-        st.subheader("Preliminary company performance")
-        st.caption("Uses Revenue and PAT candidates captured during document upload. These are unreviewed extraction candidates, not verified financial statements.")
         if not docs_view.empty:
-            preliminary_rows = []
+            st.subheader("Uploaded financial data")
+            st.caption("Upload-stage values are extraction candidates. Only reviewed or validated financial observations contribute to the Financial Health Score.")
+            upload_rows = []
             for _, doc in docs_view.iterrows():
                 for metric_name, field_name in (("Revenue", "revenue"), ("Profit after tax (PAT)", "pat")):
                     raw_value = doc.get(field_name)
                     if pd.notna(raw_value) and str(raw_value).strip() not in ("", "Not detected", "None"):
-                        numeric_match = re.search(r"-?\d[\d,]*(?:\.\d+)?", str(raw_value))
-                        preliminary_rows.append({
-                            "Metric": metric_name,
-                            "Extracted value": str(raw_value),
-                            "Period": str(doc.get("period") or "Not detected"),
-                            "Source document": str(doc.get("filename") or ""),
-                            "_numeric": float(numeric_match.group(0).replace(",", "")) if numeric_match else None,
-                        })
-            if preliminary_rows:
-                prelim_df = pd.DataFrame(preliminary_rows)
-                st.dataframe(prelim_df[["Metric", "Extracted value", "Period", "Source document"]], use_container_width=True, hide_index=True)
-                def _period_key(value):
-                    match = re.search(r"FY\s*(\d{2,4})\s*[- ]?\s*Q([1-4])|Q([1-4])\s*[- ]?\s*FY\s*(\d{2,4})", str(value), re.I)
-                    if not match:
-                        return None
-                    if match.group(1):
-                        fy, quarter = int(match.group(1)), int(match.group(2))
-                    else:
-                        quarter, fy = int(match.group(3)), int(match.group(4))
-                    fy = fy if fy >= 100 else 2000 + fy
-                    return (fy, quarter)
-
-                # Build the comparison history from all company documents, even when
-                # the user has selected only one quarter in the snapshot filter.
-                history_rows = []
-                for _, doc in company_docs.iterrows():
-                    period_text = str(doc.get("period") or "Not detected")
-                    for metric_name, field_name in (("Revenue", "revenue"), ("Profit after tax (PAT)", "pat")):
-                        raw_value = doc.get(field_name)
-                        if pd.notna(raw_value) and str(raw_value).strip() not in ("", "Not detected", "None"):
-                            numeric_match = re.search(r"-?\d[\d,]*(?:\.\d+)?", str(raw_value))
-                            if numeric_match:
-                                history_rows.append({
-                                    "Metric": metric_name,
-                                    "Period": period_text,
-                                    "_numeric": float(numeric_match.group(0).replace(",", "")),
-                                    "_doc_id": doc.get("id", 0),
-                                })
-
-                history_df = pd.DataFrame(history_rows)
-                if not history_df.empty:
-                    history_df["_period_key"] = history_df["Period"].apply(_period_key)
-                    history_df = history_df[history_df["_period_key"].notna()].copy()
-                else:
-                    history_df = pd.DataFrame(columns=["Metric", "Period", "_numeric", "_doc_id", "_period_key"])
-
-                target_key = _period_key(snapshot_period) if snapshot_period != "All periods" else None
-                if target_key is None and snapshot_period == "All periods" and not history_df.empty:
-                    target_key = max(history_df["_period_key"].tolist())
-
-                metric_comparisons = []
-                if target_key is not None and not history_df.empty:
-                    for metric_name in ("Revenue", "Profit after tax (PAT)"):
-                        metric_rows = history_df[
-                            (history_df["Metric"] == metric_name) & history_df["_numeric"].notna()
-                        ].sort_values("_doc_id").drop_duplicates(subset=["_period_key"], keep="last")
-                        by_period = {row["_period_key"]: row["_numeric"] for _, row in metric_rows.iterrows()}
-                        current_value = by_period.get(target_key)
-                        if current_value is None:
-                            continue
-
-                        previous_quarter = (target_key[0] - 1, 4) if target_key[1] == 1 else (target_key[0], target_key[1] - 1)
-                        previous_year = (target_key[0] - 1, target_key[1])
-
-                        # QoQ is the primary trend comparison. YoY is an additional
-                        # comparison when the same quarter last year is available.
-                        if previous_quarter in by_period and by_period[previous_quarter] != 0:
-                            prior = by_period[previous_quarter]
-                            change = (current_value - prior) / abs(prior) * 100
-                            metric_comparisons.append({
-                                "Metric": metric_name,
-                                "Comparison": "QoQ",
-                                "Change": f"{change:+.1f}%",
-                                "_score": max(0, min(100, 50 + change * 2)),
-                            })
-                        if previous_year in by_period and by_period[previous_year] != 0:
-                            prior = by_period[previous_year]
-                            change = (current_value - prior) / abs(prior) * 100
-                            metric_comparisons.append({
-                                "Metric": metric_name,
-                                "Comparison": "YoY",
-                                "Change": f"{change:+.1f}%",
-                                "_score": max(0, min(100, 50 + change)),
-                            })
-
-                if metric_comparisons:
-                    comparison_df = pd.DataFrame(metric_comparisons)
-                    preliminary_score = sum(row["_score"] for row in metric_comparisons) / len(metric_comparisons)
-                    if preliminary_score >= 80:
-                        preliminary_label = "Strong financial performance"
-                    elif preliminary_score >= 65:
-                        preliminary_label = "Good performance with some watchpoints"
-                    elif preliminary_score >= 40:
-                        preliminary_label = "Average / Mixed performance"
-                    else:
-                        preliminary_label = "Weak financial performance"
-                    st.metric("Preliminary company performance score", f"{preliminary_score:.0f}/100", delta=preliminary_label)
-                    st.caption(f"Assessment for {snapshot_period if snapshot_period != 'All periods' else 'the latest available quarter'}. Uses available QoQ comparisons and adds YoY comparisons when prior-year data exists.")
-                    st.dataframe(comparison_df[["Metric", "Comparison", "Change"]], use_container_width=True, hide_index=True)
-                else:
-                    st.info("Not enough trend data available to calculate a performance score for this quarter. A preceding quarter (or comparable prior-year quarter) is needed.")
+                        upload_rows.append({"Metric": metric_name, "Extracted value": str(raw_value), "Period": str(doc.get("period") or "Not detected"), "Source document": str(doc.get("filename") or "")})
+            if upload_rows:
+                st.dataframe(pd.DataFrame(upload_rows), use_container_width=True, hide_index=True)
             else:
-                st.info("Company documents are available, but the upload-stage parser did not capture Revenue or PAT values. Enrichment can add further metric candidates.")
-        else:
-            st.info("No uploaded documents are available for this company and period selection yet.")
+                st.info("No upload-stage Revenue or PAT values were captured for this period.")
 
         st.divider()
         st.subheader("Enriched and reviewed financial information")
@@ -1376,80 +1275,97 @@ elif page == "Company Snapshot":
                 st.success("No pending candidates for this selection.")
 
             st.divider()
-            st.subheader(f"{selected_snapshot_company} · Company financial assessment")
-            st.caption("Rule-based company performance assessment using reviewed or validated financial observations only. External URL claims are excluded until explicitly reviewed. This is not an investment recommendation.")
-            if snapshot_period != "All periods":
-                st.info("Select All periods to assess trends. A single reporting period cannot establish whether performance is improving or deteriorating.")
-            elif reviewed.empty:
-                st.warning("Not enough reviewed financial data to assess company performance yet. Review and validate source values above; unreviewed URL claims are not included.")
-            else:
-                by_metric = {}
-                for metric_name, group in reviewed.groupby("metric"):
-                    usable = group.dropna(subset=["normalized_value"]).copy()
-                    usable["normalized_value"] = pd.to_numeric(usable["normalized_value"], errors="coerce")
-                    usable = usable.dropna(subset=["normalized_value"])
-                    usable = usable.sort_values("created_at").drop_duplicates(subset=["reporting_period"], keep="last")
-                    by_metric[metric_name] = usable.sort_values("reporting_period")
+            st.subheader(f"{selected_snapshot_company} · Financial Health Score")
+            st.caption("Uses reviewed or validated financial observations for the selected quarter, with prior-quarter and prior-year comparisons wherever available. Unreviewed external URL claims are excluded. This is not an investment recommendation.")
 
-                def _trend_points(metric_names, positive=True):
-                    groups = [by_metric[m] for m in metric_names if m in by_metric and not by_metric[m].empty]
-                    scores = []
-                    for group in groups:
-                        vals = group["normalized_value"].tolist()
-                        if len(vals) < 2 or vals[-2] == 0:
-                            continue
-                        change = (vals[-1] - vals[-2]) / abs(vals[-2])
-                        if abs(change) <= 0.05:
-                            scores.append(50)
-                        elif (change > 0 if positive else change < 0):
-                            scores.append(100)
-                        else:
-                            scores.append(0)
-                    return sum(scores) / len(scores) if scores else None
+            reviewed_history = snapshot_all[snapshot_all["review_status"].fillna("Pending review").isin(["Reviewed", "Validated"])].copy()
+            target_period = snapshot_period
+            if target_period == "All periods":
+                candidates = reviewed_history["reporting_period"].dropna().astype(str).tolist()
+                target_period = max(candidates) if candidates else None
 
-                signals = [
-                    ("Revenue growth", _trend_points(["Revenue"]), 20),
-                    ("Profitability & margins", _trend_points(["EBITDA", "Profit after tax (PAT)", "EBITDA margin", "PAT margin", "Gross margin"]), 25),
-                    ("Operating cash flow", _trend_points(["Operating cash flow"]), 20),
-                    ("Net debt trend", _trend_points(["Net debt"], positive=False), 15),
-                    ("EPS trend", _trend_points(["EPS"]), 10),
-                    ("R&D / investment trend", _trend_points(["R&D expenditure"]), 10),
-                ]
-                available_weight = sum(weight for _, value, weight in signals if value is not None)
-                if available_weight < 40:
-                    st.warning(f"Insufficient reviewed trend coverage to assign a company performance category ({available_weight}% of weighted dimensions available; at least 40% required).")
+            def _snapshot_period_key(value):
+                match = re.search(r"FY\s*(\d{2,4})\s*[- ]?\s*Q([1-4])|Q([1-4])\s*[- ]?\s*FY\s*(\d{2,4})", str(value), re.I)
+                if not match:
+                    return None
+                if match.group(1):
+                    fy, quarter = int(match.group(1)), int(match.group(2))
                 else:
-                    performance_score = sum(value * weight for _, value, weight in signals if value is not None) / available_weight
-                    if performance_score >= 80:
-                        label = "Strong financial performance"
-                        explanation = "The reviewed indicators show broadly positive financial momentum, profitability and/or cash generation."
-                    elif performance_score >= 65:
-                        label = "Good performance with some watchpoints"
-                        explanation = "The company shows reasonable performance overall, with selected indicators that merit monitoring."
-                    elif performance_score >= 40:
-                        label = "Average / Mixed performance"
-                        explanation = "The reviewed indicators show a mix of positive, stable and weakening trends."
+                    quarter, fy = int(match.group(3)), int(match.group(4))
+                return (fy if fy >= 100 else 2000 + fy, quarter)
+
+            target_key = _snapshot_period_key(target_period) if target_period else None
+            if reviewed_history.empty or target_key is None:
+                st.info("Not enough data to assess financial health for this reporting period. Reviewed financial metrics with an identifiable quarter are required.")
+            else:
+                reviewed_history["_period_key"] = reviewed_history["reporting_period"].apply(_snapshot_period_key)
+                reviewed_history["normalized_value"] = pd.to_numeric(reviewed_history["normalized_value"], errors="coerce")
+                reviewed_history = reviewed_history.dropna(subset=["_period_key", "normalized_value"])
+                reviewed_history = reviewed_history[reviewed_history["_period_key"] <= target_key].copy()
+
+                metric_config = {
+                    "Revenue": ("Revenue growth", 20, True),
+                    "EBITDA": ("Profitability & margins", 25, True),
+                    "Profit after tax (PAT)": ("Profitability & margins", 25, True),
+                    "EBITDA margin": ("Profitability & margins", 25, True),
+                    "PAT margin": ("Profitability & margins", 25, True),
+                    "Gross margin": ("Profitability & margins", 25, True),
+                    "Operating cash flow": ("Operating cash flow", 20, True),
+                    "Net debt": ("Net debt trend", 15, False),
+                    "EPS": ("EPS trend", 10, True),
+                    "R&D expenditure": ("R&D / investment context", 10, None),
+                }
+                dimension_scores = {}
+                comparison_rows = []
+                for metric_name, (dimension, weight, positive_direction) in metric_config.items():
+                    rows = reviewed_history[reviewed_history["metric"] == metric_name].copy()
+                    rows = rows.sort_values("created_at").drop_duplicates(subset=["_period_key"], keep="last")
+                    values = {row["_period_key"]: row["normalized_value"] for _, row in rows.iterrows()}
+                    current_value = values.get(target_key)
+                    if current_value is None:
+                        continue
+                    prior_q = (target_key[0] - 1, 4) if target_key[1] == 1 else (target_key[0], target_key[1] - 1)
+                    prior_y = (target_key[0] - 1, target_key[1])
+                    metric_scores = []
+                    for comparison, prior_key in (("QoQ", prior_q), ("YoY", prior_y)):
+                        prior_value = values.get(prior_key)
+                        if prior_value is None or prior_value == 0:
+                            continue
+                        change = (current_value - prior_value) / abs(prior_value) * 100
+                        if positive_direction is None or abs(change) <= 5:
+                            score = 50
+                        elif (change > 0) == positive_direction:
+                            score = 100
+                        else:
+                            score = 0
+                        metric_scores.append(score)
+                        comparison_rows.append({"Metric": metric_name, "Comparison": comparison, "Change": f"{change:+.1f}%", "Trend score": f"{score}/100"})
+                    if metric_scores:
+                        dimension_scores.setdefault(dimension, []).append((sum(metric_scores) / len(metric_scores), weight))
+
+                effective_weights = {name: max(weight for _, weight in scores) for name, scores in dimension_scores.items()}
+                available_weight = sum(effective_weights.values())
+                if available_weight < 40:
+                    st.info("Not enough trend data to assess financial health. More reviewed metrics with prior-quarter or prior-year comparisons are needed.")
+                else:
+                    dimension_values = {name: sum(score for score, _ in scores) / len(scores) for name, scores in dimension_scores.items()}
+                    financial_health_score = sum(dimension_values[name] * effective_weights[name] for name in dimension_values) / available_weight
+                    if financial_health_score >= 80:
+                        health_label = "Strong financial health"
+                    elif financial_health_score >= 65:
+                        health_label = "Good financial health · some watchpoints"
+                    elif financial_health_score >= 40:
+                        health_label = "Average / mixed financial health"
                     else:
-                        label = "Weak financial performance"
-                        explanation = "Multiple reviewed indicators point to sustained financial or operating deterioration."
-                    score_delta = f"{performance_score - preliminary_score:+.0f} points vs preliminary" if preliminary_score is not None else None
-                    st.metric("Enriched company performance score", f"{performance_score:.0f}/100", delta=score_delta, help=label)
-                    st.write(f"**Assessment: {label}**")
-                    st.write(explanation)
-                    st.caption(f"Assessment coverage: {available_weight}% of weighted dimensions. Missing dimensions are excluded and available weights are proportionally rescaled.")
-                    assessment_table = pd.DataFrame([
-                        {"Dimension": name, "Weight": f"{weight}%", "Available score": f"{value:.0f}/100" if value is not None else "Not enough trend data"}
-                        for name, value, weight in signals
-                    ])
-                    st.dataframe(assessment_table, use_container_width=True, hide_index=True)
-                    with st.expander("How the four performance categories are interpreted"):
-                        st.markdown(
-                            "**Strong financial performance (80–100)** — positive revenue, EBITDA and PAT growth; stable or improving margins; positive cash generation; manageable or declining debt; no major negative trend.\n\n"
-                            "**Good performance with some watchpoints (65–79)** — revenue stable or growing; most profitability indicators healthy; one or two areas such as margins, cash flow or debt need attention.\n\n"
-                            "**Average / Mixed performance (40–64)** — weak or inconsistent growth, stagnant profitability or margin pressure, inconsistent cash generation, or debt / working-capital concerns.\n\n"
-                            "**Weak financial performance (below 40)** — declining revenue and/or profitability, materially deteriorating margins, persistently negative operating cash flow, rising net debt or multiple sustained weaknesses."
-                        )
-                    st.warning("This is an experimental rule-based trend proxy. It compares the latest two reviewed observations per metric; periods may not be consecutive or directly comparable. R&D growth is treated as a neutral directional signal, not automatically as good or bad. Review source values and context before relying on the score.")
+                        health_label = "Weak financial health"
+                    st.metric("Financial Health Score", f"{financial_health_score:.0f}/100", delta=health_label)
+                    st.caption(f"Assessment for {target_period}. {len(dimension_values)} financial dimensions contribute; unavailable dimensions are excluded and remaining weights rescaled.")
+                    if comparison_rows:
+                        st.markdown("**Comparisons contributing to the score**")
+                        st.dataframe(pd.DataFrame(comparison_rows), use_container_width=True, hide_index=True)
+                    st.dataframe(pd.DataFrame([{"Financial health dimension": name, "Score": f"{value:.0f}/100"} for name, value in dimension_values.items()]), use_container_width=True, hide_index=True)
+                    st.caption("R&D expenditure is contextual and is not automatically treated as positive or negative. This is an experimental trend-based score; consider absolute financial levels and business context too.")
+
 
 elif page == "Upload Documents":
     st.header("Build a document collection")
