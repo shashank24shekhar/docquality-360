@@ -794,7 +794,8 @@ def process_file(upload, company, batch_id, ticker=""):
         try:
             _, auto_candidates = save_enrichment(
                 storage_company, "Upload-stage scan", upload.name, text,
-                normalized_period, source_document_id=int(inserted_document_id)
+                normalized_period, source_document_id=int(inserted_document_id),
+                record_run=False
             )
             auto_enrichment_message = (
                 f" · {len(auto_candidates)} financial candidate(s) queued for review"
@@ -1009,7 +1010,7 @@ def migrate_historical_enrichment_facts():
 migrate_historical_enrichment_facts()
 
 
-def save_enrichment(company, source_type, source_name, source_text, period, source_url=None, source_document_id=None):
+def save_enrichment(company, source_type, source_name, source_text, period, source_url=None, source_document_id=None, record_run=True):
     candidates = extract_financial_candidates(source_text, company, period, source_type, source_name, source_url, source_document_id)
     run_id = "ENR-" + datetime.now().strftime("%y%m%d-%H%M%S-%f")
     now = datetime.now().isoformat(timespec="seconds")
@@ -1051,12 +1052,13 @@ def save_enrichment(company, source_type, source_name, source_text, period, sour
             (metric_id,source_identifier,item.get("source_type"),item.get("source_name"),
              item.get("source_url"),item.get("source_document_id"),item.get("evidence"),now))
 
-        status = "Completed" if inserted or merged else "No metrics detected"
-        message = f"{inserted} unique metric(s) added; {merged} duplicate observation(s) linked to existing facts." if candidates else "No supported financial metric/value pairs were detected."
-        conn.execute("""INSERT INTO enrichment_runs(
-            run_id,company,source_type,source_name,source_url,status,message,metrics_found,created_at
-        ) VALUES(?,?,?,?,?,?,?,?,?)""",
-        (run_id,company,source_type,source_name,source_url,status,message,inserted,now))
+        if record_run:
+            status = "Completed" if inserted or merged else "No metrics detected"
+            message = f"{inserted} unique metric(s) added; {merged} duplicate observation(s) linked to existing facts." if candidates else "No supported financial metric/value pairs were detected."
+            conn.execute("""INSERT INTO enrichment_runs(
+                run_id,company,source_type,source_name,source_url,status,message,metrics_found,created_at
+            ) VALUES(?,?,?,?,?,?,?,?,?)""",
+            (run_id,company,source_type,source_name,source_url,status,message,inserted,now))
     return run_id, candidates
 
 def _validate_public_url(url):
@@ -2182,11 +2184,13 @@ elif page == "Enrichment Centre":
 
         with db() as conn:
             if is_general_collection:
-                metric_rows=pd.read_sql_query("SELECT * FROM enrichment_metrics ORDER BY id DESC",conn)
-                run_rows=pd.read_sql_query("SELECT * FROM enrichment_runs ORDER BY created_at DESC",conn)
+                all_metric_rows=pd.read_sql_query("SELECT * FROM enrichment_metrics ORDER BY id DESC",conn)
+                run_rows=pd.read_sql_query("SELECT * FROM enrichment_runs WHERE source_type IN ('Enrichment Centre', 'User URL') ORDER BY created_at DESC",conn)
             else:
-                metric_rows=pd.read_sql_query("SELECT * FROM enrichment_metrics WHERE company=? ORDER BY id DESC",conn,params=(company,))
-                run_rows=pd.read_sql_query("SELECT * FROM enrichment_runs WHERE company=? ORDER BY created_at DESC",conn,params=(company,))
+                all_metric_rows=pd.read_sql_query("SELECT * FROM enrichment_metrics WHERE company=? ORDER BY id DESC",conn,params=(company,))
+                run_rows=pd.read_sql_query("SELECT * FROM enrichment_runs WHERE company=? AND source_type IN ('Enrichment Centre', 'User URL') ORDER BY created_at DESC",conn,params=(company,))
+        upload_metric_rows = all_metric_rows[all_metric_rows["source_type"] == "Upload-stage scan"].copy() if not all_metric_rows.empty else all_metric_rows.copy()
+        metric_rows = all_metric_rows[all_metric_rows["source_type"].isin(["Enrichment Centre", "User URL"])].copy() if not all_metric_rows.empty else all_metric_rows.copy()
         st.divider()
         st.subheader("Recent enrichment sources")
         st.caption("This history shows which uploaded documents and external URLs have been used for this collection." if is_general_collection else "This history shows which uploaded documents and external URLs have been used for this company.")
@@ -2203,6 +2207,15 @@ elif page == "Enrichment Centre":
             for _, source_row in recent_sources.head(10).iterrows():
                 if pd.notna(source_row["External URL"]) and str(source_row["External URL"]).strip():
                     st.markdown(f"- [{source_row['Document / URL']}]({source_row['External URL']}) · {source_row['Status']} · {source_row['Metric candidates']} candidates")
+
+        st.divider()
+        st.subheader("Upload-stage financial candidates")
+        st.caption("Automatically identified during document upload. These are raw candidates for review, not completed enrichment.")
+        if upload_metric_rows.empty:
+            st.info("No upload-stage candidates.")
+        else:
+            upload_cols=["metric","reported_value","normalized_value","normalized_unit","reporting_period","source_name","confidence"]
+            st.dataframe(upload_metric_rows[upload_cols],use_container_width=True,hide_index=True)
 
         st.divider()
         st.subheader("Enriched financial candidates")
