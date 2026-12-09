@@ -990,8 +990,9 @@ if page == "Overview":
         if all_scope_companies_enriched:
             company_coverage = [min(100, round(company_metric_counts[c] / metric_catalogue_size * 100)) for c in scope_companies]
             enrichment_score = round(sum(company_coverage) / len(company_coverage))
-            enrichment_foot = f"All {len(scope_companies)} companies enriched · average {sum(company_metric_counts[c] for c in scope_companies)} metric types across company records · coverage, not accuracy"
-            enrichment_hint = "Average per-company metric coverage"
+            average_metrics = sum(company_metric_counts[c] for c in scope_companies) / len(scope_companies)
+            enrichment_foot = f"Average {average_metrics:.1f} of {metric_catalogue_size} tracked metric types captured per company across {len(scope_companies)} companies. Measures coverage, not accuracy."
+            enrichment_hint = "Average share of tracked metrics captured per company"
         else:
             enrichment_score = None
             enrichment_foot = f"{len(enriched_scope_companies)} of {len(scope_companies)} companies enriched · portfolio score shown when all are enriched"
@@ -1028,7 +1029,7 @@ if page == "Overview":
             fig.update_traces(line=dict(width=4), marker=dict(size=12), textposition="top center")
             fig.update_layout(height=330, margin=dict(l=15,r=15,t=25,b=65), yaxis_title="Score / 100", xaxis_title="", showlegend=False)
             st.plotly_chart(fig, use_container_width=True)
-            st.caption("Enrichment score is coverage of distinct tracked metric types found in enriched sources, not correctness. Validation remains WIP.")
+            st.caption("Enrichment score tells you how much of the tracked financial-metric catalogue has been captured by enrichment. It does not measure whether the extracted values are correct; that requires validation.")
         else:
             st.info("Upload company documents to start measuring stage-level quality. The chart will populate as soon as the first PDFs are processed.")
         st.caption("Upload score uses the current rule-based document quality score. Extraction score is an illustrative POC proxy based on text density and whether Revenue/PAT candidates were found; it is not ground-truth accuracy.")
