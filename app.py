@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import re
 import sqlite3
 from datetime import datetime
@@ -1111,6 +1112,20 @@ def fetch_article_text(url):
     parser.feed(payload.decode("utf-8",errors="replace"))
     return " ".join(parser.parts), final_url, "Web article"
 
+# Reset protection: salted PBKDF2-HMAC-SHA256 verifier (never store the password itself).
+_RESET_PASSWORD_SALT = "3dVBJZvGXKsKK62CmnbTKw=="
+_RESET_PASSWORD_HASH = "OdOp5qf3NeSebRrF0htZGSEAIGhANT+A5RitnGL8pAM="
+
+def verify_reset_password(candidate):
+    try:
+        salt = __import__("base64").b64decode(_RESET_PASSWORD_SALT)
+        expected = __import__("base64").b64decode(_RESET_PASSWORD_HASH)
+        actual = hashlib.pbkdf2_hmac("sha256", candidate.encode("utf-8"), salt, 600_000)
+        return hmac.compare_digest(actual, expected)
+    except Exception:
+        return False
+
+
 def reset_all_workspace_data():
     """Clear all user-generated workspace records and uploaded PDFs; retain schema and app code."""
     with db() as conn:
@@ -1186,13 +1201,25 @@ st.sidebar.caption("POC · Rule-based baseline scoring")
 with st.sidebar.expander("⚠️ Reset workspace data"):
     st.warning("Permanently deletes all uploaded PDFs, document records, processing attempts, batches, enrichment runs, extracted metrics, URL history and custom metric definitions from this local workspace.")
     reset_confirmation = st.text_input("Type RESET ALL DATA to confirm", key="reset_all_data_confirmation")
+    reset_password = st.text_input("Reset password", type="password", key="reset_all_data_password")
     if st.session_state.get("reset_all_data_done"):
         st.success("Workspace data has been cleared. The application and company configuration remain available.")
-    if st.button("Delete all workspace data", type="primary", disabled=(reset_confirmation != "RESET ALL DATA" or st.session_state.get("reset_all_data_done", False)), use_container_width=True):
-        reset_all_workspace_data()
-        st.session_state["reset_all_data_done"] = True
-        st.session_state["reset_completed_page"] = page
-        st.rerun()
+    reset_ready = (
+        reset_confirmation == "RESET ALL DATA"
+        and bool(reset_password)
+        and not st.session_state.get("reset_all_data_done", False)
+    )
+    if st.button("Delete all workspace data", type="primary", disabled=not reset_ready, use_container_width=True):
+        if verify_reset_password(reset_password):
+            reset_all_workspace_data()
+            st.session_state["reset_all_data_password"] = ""
+            st.session_state["reset_all_data_confirmation"] = ""
+            st.session_state["reset_all_data_done"] = True
+            st.session_state["reset_completed_page"] = page
+            st.rerun()
+        else:
+            st.session_state["reset_all_data_password"] = ""
+            st.error("Incorrect reset password. Workspace data was not changed.")
 
 st.title("DocQuality 360")
 st.caption("Measure the quality and readiness of document collections.")
