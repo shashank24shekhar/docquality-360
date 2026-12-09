@@ -350,34 +350,8 @@ def init_db():
                 FOREIGN KEY(metric_id) REFERENCES enrichment_metrics(id)
             )
         """)
-        # Backfill stable fact/source identities and collapse historical duplicates.
-        historical = conn.execute("SELECT * FROM enrichment_metrics ORDER BY id").fetchall()
-        canonical_by_hash = {}
-        for old in historical:
-            fact_hash = _financial_content_hash(
-                old["company"], old["metric"], old["reported_value"], old["normalized_value"],
-                old["normalized_unit"], old["currency"], old["reporting_period"]
-            )
-            source_id = _financial_source_identifier(
-                source_document_id=old["source_document_id"], source_url=old["source_url"],
-                source_name=old["source_name"], source_type=old["source_type"]
-            )
-            keep_id = canonical_by_hash.get(fact_hash)
-            if keep_id is None:
-                canonical_by_hash[fact_hash] = int(old["id"])
-                keep_id = int(old["id"])
-                conn.execute(
-                    "UPDATE enrichment_metrics SET content_hash=?, source_identifier=? WHERE id=?",
-                    (fact_hash, source_id, keep_id)
-                )
-            else:
-                # Preserve the strongest review state on the surviving fact.
-                statuses = {"Pending review": 0, "Reviewed": 1, "Validated": 2, "Rejected": -1}
-                current = conn.execute("SELECT review_status FROM enrichment_metrics WHERE id=?", (keep_id,)).fetchone()
-                old_status = old["review_status"] or "Pending review"
-                current_status = (current["review_status"] if current else None) or "Pending review"
-                if statuses.get(old_status, 0) > statuses.get(current_status, 0):
-                    conn.execute("UPDATE enrichment_metrics SET review_status=? WHERE id=?", (old_status, keep_id))
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_enrichment_content_hash ON enrichment_metrics(content_hash)")
+        conn.execute("UPDATE enrichment_metrics SET review_status=? WHERE id=?", (old_status, keep_id))
             conn.execute("""INSERT OR IGNORE INTO enrichment_metric_sources(
                 metric_id,source_identifier,source_type,source_name,source_url,
                 source_document_id,evidence,created_at
@@ -975,6 +949,41 @@ def _financial_source_identifier(source_document_id=None, source_url=None, sourc
     else:
         raw = f"name:{_norm_text(str(source_name or ''))}|type:{_norm_text(str(source_type or ''))}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def migrate_historical_enrichment_facts():
+    """Backfill identities, retain provenance, and collapse pre-existing duplicate facts."""
+    with db() as conn:
+            # Backfill stable fact/source identities and collapse historical duplicates.
+            historical = conn.execute("SELECT * FROM enrichment_metrics ORDER BY id").fetchall()
+            canonical_by_hash = {}
+            for old in historical:
+                fact_hash = _financial_content_hash(
+                    old["company"], old["metric"], old["reported_value"], old["normalized_value"],
+                    old["normalized_unit"], old["currency"], old["reporting_period"]
+                )
+                source_id = _financial_source_identifier(
+                    source_document_id=old["source_document_id"], source_url=old["source_url"],
+                    source_name=old["source_name"], source_type=old["source_type"]
+                )
+                keep_id = canonical_by_hash.get(fact_hash)
+                if keep_id is None:
+                    canonical_by_hash[fact_hash] = int(old["id"])
+                    keep_id = int(old["id"])
+                    conn.execute(
+                        "UPDATE enrichment_metrics SET content_hash=?, source_identifier=? WHERE id=?",
+                        (fact_hash, source_id, keep_id)
+                    )
+                else:
+                    # Preserve the strongest review state on the surviving fact.
+                    statuses = {"Pending review": 0, "Reviewed": 1, "Validated": 2, "Rejected": -1}
+                    current = conn.execute("SELECT review_status FROM enrichment_metrics WHERE id=?", (keep_id,)).fetchone()
+                    old_status = old["review_status"] or "Pending review"
+                    current_status = (current["review_status"] if current else None) or "Pending review"
+                    if statuses.get(old_status, 0) > statuses.get(current_status, 0):
+                
+    
+migrate_historical_enrichment_facts()
 
 
 def save_enrichment(company, source_type, source_name, source_text, period, source_url=None, source_document_id=None):
