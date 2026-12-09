@@ -873,23 +873,21 @@ FINANCIAL_URL_HINTS = (
 )
 
 def _number_and_unit(text, start, end):
-    """Parse a value and only assign currency/scale when explicitly supported nearby.
+    """Extract a nearby number and resolve units from its row/table heading.
 
-    A document-wide USD/INR mention must never be attached to an unrelated row.
-    Table-level declarations are accepted only from a short local window around
-    the metric, and currency must be explicit before monetary normalization.
+    Currency and scale are inferred only from an explicit nearby declaration.
+    A scale without currency is retained as a scale, never silently converted.
     """
     source = text or ""
-    # Keep the declaration window local; wide windows can cross into another table.
-    context_start = max(0, start - 320)
-    context_end = min(len(source), end + 100)
+    context_start = max(0, start - 1200)
+    context_end = min(len(source), end + 500)
     context = source[context_start:context_end]
     snippet = source[start:min(len(source), end + 260)]
 
     number_match = re.search(
-        r"(?P<currency>₹|rs\.?|inr|usd|\$)?\s*"
-        r"(?P<number>\(?-?\d[\d,]*(?:\.\d+)?\)?)\s*"
-        r"(?P<unit>%|crores?|cr\.?|lakhs?|lacs?|millions?|mn|billions?|bn|thousands?)?",
+        r"(?P<currency>₹|rs\\.?|inr|usd|\\$)?\\s*"
+        r"(?P<number>\\(?-?\\d[\\d,]*(?:\\.\\d+)?\\)?)\\s*"
+        r"(?P<unit>%|crores?|cr\\.?|lakhs?|lacs?|millions?|mn|billions?|bn|thousands?|thousand)?",
         snippet, re.I
     )
     if not number_match:
@@ -906,72 +904,66 @@ def _number_and_unit(text, start, end):
 
     unit_token = (number_match.group("unit") or "").lower().rstrip(".")
     currency_token = (number_match.group("currency") or "").lower()
-    currency = (
-        "INR" if currency_token in ("₹", "rs", "rs.", "inr")
-        else "USD" if currency_token in ("$", "usd")
-        else None
-    )
+    currency = ("INR" if currency_token in ("₹", "rs", "rs.", "inr")
+                else "USD" if currency_token in ("$", "usd") else None)
 
-    # Only accept a table declaration when currency and scale are stated together.
-    # Examples: "₹ in lakhs", "Amounts in INR crore", "USD million".
-    declaration_pattern = (
-        r"(?:(?:amounts?|figures?|values?)\s+in\s+|"
-        r"\bin\s+)?"
-        r"(?P<currency>₹|rs\.?|inr|usd|\$)\s*"
-        r"(?:in\s+)?"
-        r"(?P<scale>crores?|cr\.?|lakhs?|lacs?|millions?|mn|billions?|bn|thousands?)"
-    )
-    declarations = list(re.finditer(declaration_pattern, context, re.I))
-    declared_currency = None
-    declared_scale = None
-    if declarations:
-        # Use a declaration only if the local window contains one unambiguous pair.
-        pairs = {
-            (
-                "INR" if m.group("currency").lower() in ("₹", "rs", "rs.", "inr") else "USD",
-                m.group("scale").lower().rstrip("."),
-            )
-            for m in declarations
-        }
-        if len(pairs) == 1:
-            declared_currency, declared_scale = next(iter(pairs))
+    scale_pattern = r"(crores?|cr\\.?|lakhs?|lacs?|millions?|mn|billions?|bn|thousands?)"
+    declaration_patterns = [
+        rf"(?:amounts?|figures?|values?)\\s*(?:are\\s*)?in\\s*(?P<currency>₹|rs\\.?|inr|usd|\\$)\\s*(?:\\(?\\s*in\\s*)?(?P<scale>{scale_pattern})",
+        rf"(?P<currency>₹|rs\\.?|inr|usd|\\$)\\s*\\(?\\s*in\\s*(?P<scale>{scale_pattern})",
+        rf"(?P<currency>₹|rs\\.?|inr|usd|\\$)\\s*(?P<scale>{scale_pattern})",
+        rf"\\b(?P<scale>{scale_pattern})\\s*(?:of\\s*)?(?:₹|rs\\.?|inr|usd|\\$)",
+    ]
+    declarations = []
+    for pattern in declaration_patterns:
+        declarations.extend(re.finditer(pattern, context, re.I))
 
+    pairs = set()
+    for m in declarations:
+        groups = m.groupdict()
+        cur = (groups.get("currency") or "").lower()
+        if not cur and re.search(r"(?:₹|rs\\.?|inr)", m.group(0), re.I):
+            cur = "inr"
+        elif not cur and re.search(r"(?:\\$|usd)", m.group(0), re.I):
+            cur = "usd"
+        scale = (groups.get("scale") or "").lower().rstrip(".")
+        if scale:
+            pairs.add(("INR" if cur in ("₹", "rs", "rs.", "inr") else
+                       "USD" if cur in ("$", "usd") else None, scale))
+
+    # A nearby explicit declaration is usable only when it is unambiguous.
+    declared_currency, declared_scale = (next(iter(pairs)) if len(pairs) == 1 else (None, None))
     if not unit_token and declared_scale:
         unit_token = declared_scale
-    if not currency and declared_currency and declared_scale and unit_token == declared_scale:
+    if not currency and declared_currency and unit_token == declared_scale:
         currency = declared_currency
 
     if unit_token == "%":
         return raw_num, value, "%", currency
-
     if not unit_token:
         return raw_num, None, "Unit not identified", currency
 
-    # Do not infer a currency from unrelated mentions elsewhere in the PDF.
     if currency == "INR":
-        scale = {
+        factor = {
             "crore": 1, "crores": 1, "cr": 1,
             "lakh": 0.01, "lakhs": 0.01, "lac": 0.01, "lacs": 0.01,
             "million": 0.1, "millions": 0.1, "mn": 0.1,
             "billion": 100, "billions": 100, "bn": 100,
             "thousand": 0.0001, "thousands": 0.0001,
         }.get(unit_token)
-        if scale is not None:
-            return raw_num, value * scale, "INR crore", currency
-
+        if factor is not None:
+            return raw_num, value * factor, "INR crore", currency
     if currency == "USD":
-        scale = {
+        factor = {
             "million": 1, "millions": 1, "mn": 1,
             "billion": 1000, "billions": 1000, "bn": 1000,
             "thousand": 0.001, "thousands": 0.001,
             "crore": 10, "crores": 10, "cr": 10,
             "lakh": 0.1, "lakhs": 0.1, "lac": 0.1, "lacs": 0.1,
         }.get(unit_token)
-        if scale is not None:
-            return raw_num, value * scale, "USD million", currency
+        if factor is not None:
+            return raw_num, value * factor, "USD million", currency
 
-    # Scale is visible, but currency is not established: preserve it without
-    # converting or labelling it as USD/INR.
     return raw_num, None, f"{unit_token} (currency not identified)", currency
 
 def extract_financial_candidates(text, company, period, source_type, source_name, source_url=None, source_document_id=None):
@@ -1099,6 +1091,28 @@ def save_enrichment(company, source_type, source_name, source_text, period, sour
             existing = conn.execute(
                 "SELECT id FROM enrichment_metrics WHERE content_hash=? LIMIT 1", (content_hash,)
             ).fetchone()
+            # Repair older upload-stage facts in place when a later pass resolves
+            # their previously unknown unit. Keep the original fact ID and review state.
+            if not existing and item.get("normalized_unit") not in ("Unit not identified", "", None):
+                existing = conn.execute(
+                    """SELECT id FROM enrichment_metrics
+                       WHERE company=? AND source_document_id=? AND reporting_period=?
+                         AND reported_value=? AND lower(coalesce(normalized_unit,'')) IN
+                             ('unit not identified','reported unit','')
+                         AND lower(metric)=lower(?) ORDER BY id LIMIT 1""",
+                    (company, item.get("source_document_id"), item.get("reporting_period"),
+                     item.get("reported_value"), item.get("metric"))
+                ).fetchone()
+                if existing:
+                    conn.execute(
+                        """UPDATE enrichment_metrics
+                           SET normalized_value=?, normalized_unit=?, currency=?,
+                               content_hash=?, source_identifier=?, evidence=?
+                           WHERE id=?""",
+                        (item.get("normalized_value"), item.get("normalized_unit"),
+                         item.get("currency"), content_hash, source_identifier,
+                         item.get("evidence"), int(existing["id"]))
+                    )
             if existing:
                 metric_id = int(existing["id"])
                 merged += 1
