@@ -596,7 +596,7 @@ def extract_financial_candidates(text, company, period, source_type, source_name
                     "metric": metric, "reported_value": raw,
                     "normalized_value": normalized, "normalized_unit": normalized_unit,
                     "currency": currency, "reporting_period": period or "Not detected",
-                    "classification": "Reported actual" if source_type == "Company document" else "Unclassified source claim",
+                    "classification": "Unclassified source claim — review before use",
                     "source_type": source_type, "source_name": source_name,
                     "source_url": source_url, "source_document_id": source_document_id,
                     "evidence": evidence, "confidence": "Heuristic candidate",
