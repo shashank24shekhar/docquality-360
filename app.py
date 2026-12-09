@@ -945,6 +945,37 @@ if page == "Overview":
                 documents=("id","count"), average_score=("quality_score","mean")
             ).sort_values("average_score", ascending=False)
             company_view["average_score"] = company_view["average_score"].round(1)
+
+            # Enrichment status is based on saved metric records, not merely uploaded documents.
+            with db() as conn:
+                enrichment_status = pd.read_sql_query("""
+                    SELECT company,
+                           COUNT(DISTINCT run_id) AS enrichment_runs,
+                           COUNT(*) AS metrics_captured,
+                           MAX(created_at) AS last_enriched
+                    FROM enrichment_metrics
+                    GROUP BY company
+                """, conn)
+            if not enrichment_status.empty:
+                company_view = company_view.merge(enrichment_status, on="company", how="left")
+            else:
+                company_view["enrichment_runs"] = 0
+                company_view["metrics_captured"] = 0
+                company_view["last_enriched"] = None
+            company_view["enrichment_runs"] = company_view["enrichment_runs"].fillna(0).astype(int)
+            company_view["metrics_captured"] = company_view["metrics_captured"].fillna(0).astype(int)
+            company_view["enrichment_status"] = company_view.apply(
+                lambda row: "Enriched" if row["metrics_captured"] > 0 else
+                ("Not applicable" if row["company"] == "Needs company assignment" else "Not enriched"),
+                axis=1,
+            )
+            company_view = company_view.rename(columns={
+                "average_score": "average_score",
+                "metrics_captured": "metrics captured",
+                "enrichment_runs": "enrichment runs",
+                "last_enriched": "last enriched",
+                "enrichment_status": "enrichment status",
+            })
             st.dataframe(company_view, use_container_width=True, hide_index=True, height=340)
         else:
             st.info("Company scorecards will appear after uploads.")
