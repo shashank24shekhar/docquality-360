@@ -1192,36 +1192,72 @@ if page == "Overview":
         enrichment_hint = "Tracked metric coverage for selected company"
         enrichment_foot = f"{selected_count} of {metric_catalogue_size} metric types captured · coverage, not accuracy" if selected_count else "No saved enrichment metrics for this company"
 
-    score_cols = st.columns(4)
+    # Stage diagnostics remain independent. The cumulative score adds earned
+    # points from each completed stage instead of comparing unlike scores.
+    stage_weights = {"Upload": 25.0, "Extraction": 25.0, "Enrichment": 25.0, "Validation": 25.0}
+    stage_values = {
+        "Upload": float(upload_score) if upload_score is not None else None,
+        "Extraction": float(extraction_proxy) if extraction_proxy is not None else None,
+        "Enrichment": float(enrichment_score) if enrichment_score is not None else None,
+        "Validation": None,  # Validation rules are not implemented yet.
+    }
+    stage_descriptions = {
+        "Upload": "Document readability & completeness",
+        "Extraction": "Text availability + Revenue/PAT capture proxy",
+        "Enrichment": enrichment_foot,
+        "Validation": "WIP · consistency and provenance rules planned",
+    }
+    stage_labels = ["Upload", "Extraction", "Enrichment", "Validation"]
+    cumulative_rows = []
+    cumulative_points = 0.0
+    cumulative_possible = 0.0
+    for stage in stage_labels:
+        value = stage_values[stage]
+        if value is not None:
+            cumulative_points += stage_weights[stage] * max(0.0, min(100.0, value)) / 100.0
+            cumulative_possible += stage_weights[stage]
+        cumulative_rows.append({
+            "Stage": stage,
+            "Cumulative points earned": round(cumulative_points, 1),
+            "Stage diagnostic": value,
+            "Stage weight": stage_weights[stage],
+        })
+    cumulative_readiness = round(cumulative_points)
+    readiness_ceiling = round(cumulative_possible)
+
+    score_cols = st.columns(5)
     score_cards = [
-        ("Upload score", f"{upload_score:.0f}/100" if upload_score is not None else "—", "Current document-quality baseline", "Document readability & completeness"),
-        ("Extraction score", f"{extraction_proxy:.0f}/100" if extraction_proxy is not None else "—", "Prototype proxy · text + Revenue/PAT capture", "Not a verified extraction-accuracy score"),
+        ("Cumulative readiness", f"{cumulative_readiness}/100", "Earned points carried forward across completed stages", f"{readiness_ceiling}/100 points currently measurable; validation is not yet implemented"),
+        ("Upload score", f"{upload_score:.0f}/100" if upload_score is not None else "—", "Stage diagnostic", "Document readability & completeness"),
+        ("Extraction score", f"{extraction_proxy:.0f}/100" if extraction_proxy is not None else "—", "Stage diagnostic", "Prototype proxy, not verified extraction accuracy"),
         ("Enrichment score", f"{enrichment_score}/100" if enrichment_score is not None else "N/A", enrichment_hint, enrichment_foot),
-        ("Validation score", "WIP", "Validation rules not implemented", "Consistency & provenance checks planned"),
+        ("Validation score", "WIP", "Stage diagnostic", "Consistency & provenance checks planned"),
     ]
     for col, (label, value, hint, foot) in zip(score_cols, score_cards):
         with col:
-            st.markdown(f'<div class="dq-score"><div class="label">{label}</div><div class="score" style="font-size:1.65rem">{value}</div><div class="hint">{hint}</div><div class="dq-muted">{foot}</div></div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="dq-score"><div class="label">{label}</div><div class="score" style="font-size:1.55rem">{value}</div><div class="hint">{hint}</div><div class="dq-muted">{foot}</div></div>', unsafe_allow_html=True)
 
     st.markdown("")
     chart_col, metrics_col = st.columns([2.15,1])
     with chart_col:
-        st.subheader("Quality improvement across the pipeline")
-        if total and upload_score is not None and extraction_proxy is not None:
-            stage_chart = pd.DataFrame({
-                "Stage": ["Upload · document quality", "Extraction · coverage proxy"],
-                "Score": [round(upload_score,1), round(extraction_proxy,1)],
-            })
-            if enrichment_score is not None:
-                stage_chart = pd.concat([stage_chart, pd.DataFrame({"Stage":["Enrichment · metric coverage"],"Score":[enrichment_score]})], ignore_index=True)
-            fig = px.line(stage_chart, x="Stage", y="Score", markers=True, range_y=[0,100], text="Score")
+        st.subheader("Cumulative pipeline readiness")
+        available_stages = [row for row in cumulative_rows if stage_values[row["Stage"]] is not None]
+        if available_stages:
+            stage_chart = pd.DataFrame(available_stages)
+            fig = px.line(
+                stage_chart, x="Stage", y="Cumulative points earned",
+                markers=True, range_y=[0,100], text="Cumulative points earned",
+            )
             fig.update_traces(line=dict(width=4), marker=dict(size=12), textposition="top center")
-            fig.update_layout(height=330, margin=dict(l=15,r=15,t=25,b=65), yaxis_title="Score / 100", xaxis_title="", showlegend=False)
+            fig.update_layout(height=330, margin=dict(l=15,r=15,t=25,b=65), yaxis_title="Cumulative points / 100", xaxis_title="", showlegend=False)
             st.plotly_chart(fig, use_container_width=True)
-            st.caption("Enrichment score tells you how much of the tracked financial-metric catalogue has been captured by enrichment. It does not measure whether the extracted values are correct; that requires validation.")
+            st.caption(
+                "Each completed stage contributes up to 25 points. Earlier earned points are carried forward; "
+                "new stages add their own contribution. Stage diagnostic scores remain visible separately. "
+                "Validation contributes no points until validation rules are implemented."
+            )
         else:
-            st.info("Upload company documents to start measuring stage-level quality. The chart will populate as soon as the first PDFs are processed.")
-        st.caption("Upload score uses the current rule-based document quality score. Extraction score is an illustrative POC proxy based on text density and whether Revenue/PAT candidates were found; it is not ground-truth accuracy.")
+            st.info("Upload company documents to start measuring cumulative pipeline readiness.")
 
     with metrics_col:
         st.subheader("Collection snapshot")
