@@ -868,8 +868,14 @@ FINANCIAL_URL_HINTS = (
 )
 
 def _number_and_unit(text, start, end):
-    snippet = text[start:min(len(text), end+180)]
-    match = re.search(r"(?P<currency>₹|rs\.?|inr|usd|\$)?\s*(?P<number>\(?-?\d[\d,]*(?:\.\d+)?\)?)\s*(?P<unit>%|crores?|cr\.?|lakhs?|lacs?|millions?|mn|billions?|bn|thousands?)?", snippet, re.I)
+    # Include nearby table headers/footnotes because Indian financial statements
+    # frequently declare the scale once (e.g. "₹ in lakhs") rather than per row.
+    context = text[max(0, start-700):min(len(text), end+700)]
+    snippet = text[start:min(len(text), end+260)]
+    match = re.search(
+        r"(?P<currency>₹|rs\.?|inr|usd|\$)?\s*(?P<number>\(?-?\d[\d,]*(?:\.\d+)?\)?)\s*(?P<unit>%|crores?|cr\.?|lakhs?|lacs?|millions?|mn|billions?|bn|thousands?)?",
+        snippet, re.I
+    )
     if not match:
         return None
     raw_num = match.group("number").replace(",", "")
@@ -880,17 +886,32 @@ def _number_and_unit(text, start, end):
         return None
     if negative:
         value = -value
+
     unit = (match.group("unit") or "").lower().rstrip(".")
     currency_token = (match.group("currency") or "").lower()
     currency = "INR" if currency_token in ("₹", "rs", "rs.", "inr") else ("USD" if currency_token in ("$", "usd") else None)
+
+    # Infer a declared table scale only from explicit nearby wording.
+    if not unit:
+        declared = re.search(
+            r"(?:amounts?\s+in|figures?\s+in|\(?in\s+|₹\s*in\s*|rs\.?\s*in\s*|inr\s+in\s*)"
+            r"(crores?|cr\.?|lakhs?|lacs?|millions?|mn|billions?|bn|thousands?)",
+            context, re.I
+        )
+        if declared:
+            unit = declared.group(1).lower().rstrip(".")
+            currency = currency or ("INR" if re.search(r"(₹|rs\.?|inr)", context, re.I) else None)
+
     scale = {"crore":1,"crores":1,"cr":1,"lakh":0.01,"lakhs":0.01,"lac":0.01,"lacs":0.01,
              "million":0.1,"millions":0.1,"mn":0.1,"billion":10,"billions":10,"bn":10,
              "thousand":0.0001,"thousands":0.0001}.get(unit)
     if scale is not None and currency == "INR":
         return raw_num, value*scale, "INR crore", currency
-    if unit in ("%",):
+    if unit == "%":
         return raw_num, value, "%", currency
-    return raw_num, None, unit or "reported unit", currency
+    if scale is not None and currency == "USD":
+        return raw_num, value*scale, "USD million", currency
+    return raw_num, None, unit or "Unit not identified", currency
 
 def extract_financial_candidates(text, company, period, source_type, source_name, source_url=None, source_document_id=None):
     rows = []
@@ -1563,35 +1584,76 @@ elif page == "Company Snapshot":
             metrics["_unit"] = metrics["_unit"].replace({"": "Unit not identified", "nan": "Unit not identified", "None": "Unit not identified", "reported unit": "Unit not identified"})
 
             st.subheader("Financial highlights")
-            st.caption("Latest available values are shown below. Pending values are provisional; reviewed and validated values are verified by your review workflow.")
+            st.caption("One row per metric and reporting period. Conflicting values are flagged rather than silently choosing one source.")
             highlight_names = ["Revenue", "EBITDA", "EBITDA margin", "Profit after tax (PAT)", "EPS"]
             highlight_cols = st.columns(5)
             for col, metric_name in zip(highlight_cols, highlight_names):
-                rows = metrics[metrics["_canonical"] == metric_name].sort_values(["created_at", "id"], ascending=[False, False])
+                rows = metrics[metrics["_canonical"] == metric_name].copy()
                 with col:
                     st.markdown(f"**{metric_name}**")
                     if rows.empty:
                         st.markdown("—")
                         st.caption("Not available")
                     else:
-                        rec = rows.iloc[0]
-                        st.markdown(f"### {rec['_display_value']} {rec['_unit']}")
-                        st.caption(f"{rec.get('reporting_period') or 'Period unknown'} · {rec['Review status']}")
+                        # Choose the selected period when filtered; otherwise choose
+                        # the most recent period using fiscal-year/quarter ordering.
+                        if selected_period == "All periods":
+                            rows["_period_sort"] = rows["reporting_period"].apply(_snapshot_period_key)
+                            rows = rows.sort_values(["_period_sort", "created_at", "id"], ascending=[False, False, False])
+                        period_key = rows.iloc[0]["reporting_period"]
+                        current = rows[rows["reporting_period"].astype(str) == str(period_key)]
+                        comparable = current.drop_duplicates(subset=["_numeric", "_unit"])
+                        if len(comparable) > 1:
+                            st.markdown("### Conflicting values")
+                            st.caption(f"{period_key} · {len(comparable)} candidates · Review required")
+                        else:
+                            rec = current.iloc[0]
+                            st.markdown(f"### {rec['_display_value']} {rec['_unit']}")
+                            st.caption(f"{period_key} · {rec['Review status']}")
 
             st.divider()
             st.subheader("Financial metrics")
-            display = metrics.sort_values(["created_at", "id"], ascending=[False, False]).drop_duplicates(
-                subset=["_canonical", "reporting_period"], keep="first"
-            ).copy()
-            display["Metric"] = display["_canonical"].replace({"": "Unmapped metric"})
-            display["Value"] = display.apply(lambda r: f"{r['_display_value']} {r['_unit']}", axis=1)
-            display["Reporting period"] = display["reporting_period"].fillna("Period not identified")
-            display["Review status"] = display["Review status"].fillna("Pending review")
-            display["Source document"] = display["source_name"].fillna("")
-            st.dataframe(
-                display[["Metric", "Value", "Reporting period", "Review status", "Source document"]],
-                use_container_width=True, hide_index=True
-            )
+            # Collapse source-level repeats into one metric-period row. If values
+            # disagree, show a conflict summary and retain details in the review expander.
+            grouped_rows = []
+            for (metric_name, reporting_period), group in metrics.groupby(["_canonical", "reporting_period"], dropna=False):
+                distinct = group.drop_duplicates(subset=["_numeric", "_unit"])
+                statuses = sorted(set(group["Review status"].astype(str)))
+                sources = sorted(set(group["source_name"].fillna("").astype(str)) - {""})
+                if len(distinct) == 1:
+                    rec = distinct.iloc[0]
+                    value_text = f"{rec['_display_value']} {rec['_unit']}"
+                else:
+                    value_text = f"Conflicting values ({len(distinct)} candidates)"
+                grouped_rows.append({
+                    "Metric": metric_name or "Unmapped metric",
+                    "Value": value_text,
+                    "Reporting period": reporting_period or "Period not identified",
+                    "Review status": ", ".join(statuses),
+                    "Source documents": f"{len(sources)} source(s)",
+                    "_sources": "; ".join(sources),
+                })
+            display = pd.DataFrame(grouped_rows)
+            if not display.empty:
+                display = display.sort_values(["Reporting period", "Metric"], ascending=[False, True])
+                st.dataframe(
+                    display[["Metric", "Value", "Reporting period", "Review status", "Source documents"]],
+                    use_container_width=True, hide_index=True
+                )
+                with st.expander("Source details and conflicting candidates"):
+                    for _, item in display.iterrows():
+                        st.markdown(f"**{item['Metric']} · {item['Reporting period']}**")
+                        st.caption(item["_sources"] or "Source not identified")
+                        group = metrics[
+                            (metrics["_canonical"] == item["Metric"]) &
+                            (metrics["reporting_period"].fillna("Period not identified") == item["Reporting period"])
+                        ]
+                        if len(group) > 1:
+                            st.dataframe(
+                                group[["_display_value", "_unit", "Review status", "source_name", "evidence"]]
+                                .rename(columns={"_display_value":"Extracted value","_unit":"Unit","source_name":"Source","evidence":"Evidence"}),
+                                use_container_width=True, hide_index=True
+                            )
 
             pending = metrics[~metrics["Review status"].isin(["Reviewed", "Validated", "Rejected"])].copy()
             with st.expander(f"Review pending metrics ({len(pending)})"):
