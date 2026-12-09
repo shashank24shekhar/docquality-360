@@ -565,11 +565,9 @@ if page == "Overview":
     st.markdown("""
     <style>
     .dq-stage {border:1px solid #dbe4f0;border-radius:13px;padding:13px 14px;background:linear-gradient(145deg,#ffffff,#f5f8ff);min-height:118px}
-    .dq-stage small {color:#64748b;font-weight:650;letter-spacing:.03em}
+    .dq-stage small {color:#526783 !important;font-weight:650;letter-spacing:.03em}
     .dq-stage h3 {margin:.25rem 0 .15rem 0;font-size:1.15rem;color:#17243A !important;font-weight:750}
-    .dq-stage small {color:#526783 !important}
     .dq-stage p {color:#526783 !important;font-size:.82rem;margin:0}
-    .dq-stage p {color:#64748b;font-size:.82rem;margin:0}
     .dq-score {border:1px solid #dbe4f0;border-radius:14px;padding:14px;background:#fff;min-height:132px}
     .dq-score .label {font-size:.86rem;color:#475569;font-weight:700}
     .dq-score .score {font-size:2rem;line-height:1.25;font-weight:800;color:#0f172a}
