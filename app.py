@@ -1168,11 +1168,68 @@ elif page == "Company Snapshot":
         selected_snapshot_company = st.selectbox("Company", companies, key="snapshot_company")
         with db() as conn:
             snapshot_all = pd.read_sql_query("SELECT * FROM enrichment_metrics WHERE company=? ORDER BY created_at DESC, id DESC", conn, params=(selected_snapshot_company,))
-        period_options = ["All periods"] + sorted([p for p in snapshot_all["reporting_period"].dropna().unique().tolist() if p and p != "Not detected"], reverse=True)
+        company_docs = df[df["company"] == selected_snapshot_company].copy() if not df.empty else pd.DataFrame()
+        doc_periods = company_docs["period"].dropna().astype(str).tolist() if not company_docs.empty else []
+        enrichment_periods = snapshot_all["reporting_period"].dropna().astype(str).tolist() if not snapshot_all.empty else []
+        available_periods = sorted({p for p in doc_periods + enrichment_periods if p and p != "Not detected"}, reverse=True)
+        period_options = ["All periods"] + available_periods
         snapshot_period = st.selectbox("Reporting period (optional)", period_options, key="snapshot_period")
         snapshot = snapshot_all if snapshot_period == "All periods" else snapshot_all[snapshot_all["reporting_period"] == snapshot_period]
+        docs_view = company_docs if snapshot_period == "All periods" else company_docs[company_docs["period"].astype(str) == snapshot_period]
+
+        # Stage 1: preliminary assessment from the document extraction already performed at upload.
+        st.subheader("Preliminary company performance")
+        st.caption("Uses Revenue and PAT candidates captured during document upload. These are unreviewed extraction candidates, not verified financial statements.")
+        if not docs_view.empty:
+            preliminary_rows = []
+            for _, doc in docs_view.iterrows():
+                for metric_name, field_name in (("Revenue", "revenue"), ("Profit after tax (PAT)", "pat")):
+                    raw_value = doc.get(field_name)
+                    if pd.notna(raw_value) and str(raw_value).strip() not in ("", "Not detected", "None"):
+                        numeric_match = re.search(r"-?\\d[\\d,]*(?:\\.\\d+)?", str(raw_value))
+                        preliminary_rows.append({
+                            "Metric": metric_name,
+                            "Extracted value": str(raw_value),
+                            "Period": str(doc.get("period") or "Not detected"),
+                            "Source document": str(doc.get("filename") or ""),
+                            "_numeric": float(numeric_match.group(0).replace(",", "")) if numeric_match else None,
+                        })
+            if preliminary_rows:
+                prelim_df = pd.DataFrame(preliminary_rows)
+                st.dataframe(prelim_df[["Metric", "Extracted value", "Period", "Source document"]], use_container_width=True, hide_index=True)
+                trend_scores = []
+                for metric_name in ("Revenue", "Profit after tax (PAT)"):
+                    metric_rows = prelim_df[(prelim_df["Metric"] == metric_name) & prelim_df["_numeric"].notna()].copy()
+                    metric_rows = metric_rows[metric_rows["Period"] != "Not detected"].drop_duplicates(subset=["Period"], keep="last")
+                    metric_rows = metric_rows.sort_values("Period")
+                    if len(metric_rows) >= 2:
+                        values = metric_rows["_numeric"].tolist()
+                        if values[-2] != 0:
+                            change = (values[-1] - values[-2]) / abs(values[-2])
+                            trend_scores.append(50 if abs(change) <= 0.05 else (100 if change > 0 else 0))
+                if trend_scores:
+                    preliminary_score = sum(trend_scores) / len(trend_scores)
+                    if preliminary_score >= 80:
+                        preliminary_label = "Strong financial performance"
+                    elif preliminary_score >= 65:
+                        preliminary_label = "Good performance with some watchpoints"
+                    elif preliminary_score >= 40:
+                        preliminary_label = "Average / Mixed performance"
+                    else:
+                        preliminary_label = "Weak financial performance"
+                    st.metric("Preliminary company performance score", f"{preliminary_score:.0f}/100", preliminary_label)
+                    st.caption(f"Preliminary trend coverage: {len(trend_scores)} of 2 available upload-stage indicators. Based only on the latest two detected periods per metric.")
+                else:
+                    st.info("Financial values were extracted, but at least two comparable reporting periods are needed to calculate a preliminary performance trend score.")
+            else:
+                st.info("Company documents are available, but the upload-stage parser did not capture Revenue or PAT values. Enrichment can add further metric candidates.")
+        else:
+            st.info("No uploaded documents are available for this company and period selection yet.")
+
+        st.divider()
+        st.subheader("Enriched and reviewed financial information")
         if snapshot.empty:
-            st.info("No enrichment observations found. Run Enrichment Centre first.")
+            st.info("No enrichment observations yet. The preliminary document data above is still available; run Enrichment Centre to add more financial metrics and improve the assessment.")
         else:
             status = snapshot["review_status"].fillna("Pending review")
             reviewed = snapshot[status.isin(["Reviewed", "Validated"])].copy()
