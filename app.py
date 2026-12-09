@@ -104,6 +104,23 @@ def detect_company_from_content(filename, text, metadata=None):
 
 def normalize_reporting_period(text, detected_period=None, filename=None):
     """Return only FY YYYY, FYNN QN, or None using filename first, then PDF content."""
+    # Parse the filename independently and first: filenames such as
+    # FY27-Q2-Earnings-Call-Transcript.pdf are authoritative period hints.
+    filename_text = Path(filename).stem.lower() if filename else ""
+    filename_patterns = [
+        r"(?<![a-z0-9])fy\s*(\d{2,4})\s*[-_/ ]+\s*q\s*([1-4])(?!\d)",
+        r"(?<![a-z0-9])q\s*([1-4])\s*[-_/ ]+\s*fy\s*(\d{2,4})(?!\d)",
+    ]
+    for idx, pattern in enumerate(filename_patterns):
+        match = re.search(pattern, filename_text)
+        if match:
+            if idx == 0:
+                fy_num, quarter = int(match.group(1)), int(match.group(2))
+            else:
+                quarter, fy_num = int(match.group(1)), int(match.group(2))
+            fy_num = fy_num if fy_num >= 100 else 2000 + fy_num
+            return f"FY{str(fy_num)[-2:]} Q{quarter}"
+
     source = " ".join(x for x in [filename or "", detected_period or "", (text or "")[:30000]] if x)
     low = source.lower()
 
@@ -327,9 +344,9 @@ def init_db():
             )
         """)
         # Backfill normalized Indian fiscal quarters for records already in the local DB.
-        for row in conn.execute("SELECT id, period, original_period FROM documents").fetchall():
+        for row in conn.execute("SELECT id, filename, period, original_period FROM documents").fetchall():
             raw_period = row["original_period"] or row["period"] or ""
-            normalized = normalize_reporting_period(raw_period, raw_period) or "Not detected"
+            normalized = normalize_reporting_period(raw_period, raw_period, row["filename"]) or "Not detected"
             if normalized != (row["period"] or "Not detected"):
                 conn.execute(
                     "UPDATE documents SET original_period=COALESCE(original_period, ?), period=? WHERE id=?",
