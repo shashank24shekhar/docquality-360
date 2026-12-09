@@ -721,7 +721,7 @@ st.sidebar.caption("Document Quality & Intelligence Observability")
 page = st.sidebar.radio(
     "Workspace",
     ["Overview", "Upload Documents", "Extraction Analytics", "Metadata & Enrichment",
-     "Validation & Exceptions", "Company Comparison", "Document Explorer"],
+     "Enrichment Centre", "Validation & Exceptions", "Company Comparison", "Document Explorer"],
 )
 st.sidebar.divider()
 st.sidebar.caption("POC · Rule-based baseline scoring")
