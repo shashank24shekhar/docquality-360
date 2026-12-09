@@ -331,6 +331,25 @@ def init_db():
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(enrichment_metrics)").fetchall()}
         if "review_status" not in columns:
             conn.execute("ALTER TABLE enrichment_metrics ADD COLUMN review_status TEXT DEFAULT 'Pending review'")
+        if "content_hash" not in columns:
+            conn.execute("ALTER TABLE enrichment_metrics ADD COLUMN content_hash TEXT")
+        if "source_identifier" not in columns:
+            conn.execute("ALTER TABLE enrichment_metrics ADD COLUMN source_identifier TEXT")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS enrichment_metric_sources (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                metric_id INTEGER NOT NULL,
+                source_identifier TEXT NOT NULL,
+                source_type TEXT,
+                source_name TEXT,
+                source_url TEXT,
+                source_document_id INTEGER,
+                evidence TEXT,
+                created_at TEXT,
+                UNIQUE(metric_id, source_identifier),
+                FOREIGN KEY(metric_id) REFERENCES enrichment_metrics(id)
+            )
+        """)
         conn.execute("UPDATE enrichment_metrics SET review_status='Pending review' WHERE review_status IS NULL OR review_status=''")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_enrichment_company ON enrichment_metrics(company)")
         conn.execute("""
@@ -889,41 +908,81 @@ def extract_financial_candidates(text, company, period, source_type, source_name
                 break
     return rows
 
+def _financial_content_hash(company, metric, reported_value, normalized_value, normalized_unit, currency, reporting_period):
+    """Stable identity for a financial fact, independent of which source reported it."""
+    numeric = pd.to_numeric(pd.Series([normalized_value]), errors="coerce").iloc[0]
+    value_key = f"{float(numeric):.10g}" if pd.notna(numeric) else _norm_text(str(reported_value or ""))
+    parts = [
+        _norm_text(str(company or "")),
+        _norm_text(canonical_financial_metric(metric) or metric or ""),
+        value_key,
+        _norm_text(str(normalized_unit or currency or "")),
+        _norm_text(str(reporting_period or "")),
+    ]
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+
+
+def _financial_source_identifier(source_document_id=None, source_url=None, source_name=None, source_type=None):
+    """Stable source identity: prefer document ID, then URL, then normalized source name."""
+    if source_document_id not in (None, "", 0, "0"):
+        raw = f"document:{source_document_id}"
+    elif source_url:
+        parsed = urlparse(str(source_url).strip())
+        raw = f"url:{parsed.scheme.lower()}://{parsed.netloc.lower()}{parsed.path.rstrip('/')}"
+    else:
+        raw = f"name:{_norm_text(str(source_name or ''))}|type:{_norm_text(str(source_type or ''))}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 def save_enrichment(company, source_type, source_name, source_text, period, source_url=None, source_document_id=None):
     candidates = extract_financial_candidates(source_text, company, period, source_type, source_name, source_url, source_document_id)
     run_id = "ENR-" + datetime.now().strftime("%y%m%d-%H%M%S-%f")
-    status = "Completed" if candidates else "No metrics detected"
-    message = f"{len(candidates)} metric candidates captured." if candidates else "No supported financial metric/value pairs were detected."
     now = datetime.now().isoformat(timespec="seconds")
+    inserted = 0
+    merged = 0
     with db() as conn:
-        conn.execute("INSERT INTO enrichment_runs(run_id,company,source_type,source_name,source_url,status,message,metrics_found,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                     (run_id,company,source_type,source_name,source_url,status,message,len(candidates),now))
         for item in candidates:
-            conn.execute("""INSERT INTO enrichment_metrics(
-                run_id,company,metric,reported_value,normalized_value,normalized_unit,currency,
-                reporting_period,classification,source_type,source_name,source_url,
-                source_document_id,evidence,confidence,created_at
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (run_id,company,item["metric"],item["reported_value"],item["normalized_value"],
-             item["normalized_unit"],item["currency"],item["reporting_period"],item["classification"],
-             item["source_type"],item["source_name"],item["source_url"],item["source_document_id"],
-             item["evidence"],item["confidence"],now))
-    return run_id, candidates
+            content_hash = _financial_content_hash(
+                company, item["metric"], item["reported_value"], item["normalized_value"],
+                item["normalized_unit"], item["currency"], item["reporting_period"]
+            )
+            source_identifier = _financial_source_identifier(
+                source_document_id=item.get("source_document_id"),
+                source_url=item.get("source_url"), source_name=item.get("source_name"),
+                source_type=item.get("source_type")
+            )
+            existing = conn.execute(
+                "SELECT id FROM enrichment_metrics WHERE content_hash=? LIMIT 1", (content_hash,)
+            ).fetchone()
+            if existing:
+                metric_id = int(existing["id"])
+                merged += 1
+            else:
+                cur = conn.execute("""INSERT INTO enrichment_metrics(
+                    run_id,company,metric,reported_value,normalized_value,normalized_unit,currency,
+                    reporting_period,classification,source_type,source_name,source_url,
+                    source_document_id,evidence,confidence,created_at,content_hash,source_identifier
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (run_id,company,item["metric"],item["reported_value"],item["normalized_value"],
+                 item["normalized_unit"],item["currency"],item["reporting_period"],item["classification"],
+                 item["source_type"],item["source_name"],item["source_url"],item["source_document_id"],
+                 item["evidence"],item["confidence"],now,content_hash,source_identifier))
+                metric_id = int(cur.lastrowid)
+                inserted += 1
+            conn.execute("""INSERT OR IGNORE INTO enrichment_metric_sources(
+                metric_id,source_identifier,source_type,source_name,source_url,
+                source_document_id,evidence,created_at
+            ) VALUES(?,?,?,?,?,?,?,?)""",
+            (metric_id,source_identifier,item.get("source_type"),item.get("source_name"),
+             item.get("source_url"),item.get("source_document_id"),item.get("evidence"),now))
 
-class _ArticleTextParser(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.parts=[]
-        self.skip_depth=0
-        self.skip_tags={"script","style","noscript","svg","nav","footer","header","aside"}
-    def handle_starttag(self, tag, attrs):
-        if tag in self.skip_tags: self.skip_depth += 1
-    def handle_endtag(self, tag):
-        if tag in self.skip_tags and self.skip_depth: self.skip_depth -= 1
-    def handle_data(self, data):
-        if not self.skip_depth:
-            value=data.strip()
-            if value: self.parts.append(value)
+        status = "Completed" if inserted or merged else "No metrics detected"
+        message = f"{inserted} unique metric(s) added; {merged} duplicate observation(s) linked to existing facts." if candidates else "No supported financial metric/value pairs were detected."
+        conn.execute("""INSERT INTO enrichment_runs(
+            run_id,company,source_type,source_name,source_url,status,message,metrics_found,created_at
+        ) VALUES(?,?,?,?,?,?,?,?,?)""",
+        (run_id,company,source_type,source_name,source_url,status,message,inserted,now))
+    return run_id, candidates
 
 def _validate_public_url(url):
     parsed=urlparse((url or "").strip())
