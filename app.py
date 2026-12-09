@@ -3,6 +3,11 @@ import re
 import sqlite3
 from datetime import datetime
 from pathlib import Path
+from html.parser import HTMLParser
+from urllib.parse import urlparse, urljoin
+from urllib.request import Request, build_opener, HTTPRedirectHandler
+import ipaddress
+import socket
 
 import fitz
 import pandas as pd
@@ -279,6 +284,24 @@ def init_db():
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_docs_hash ON documents(source_hash)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_docs_company ON documents(company)")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS enrichment_runs (
+                run_id TEXT PRIMARY KEY, company TEXT, source_type TEXT,
+                source_name TEXT, source_url TEXT, status TEXT, message TEXT,
+                metrics_found INTEGER DEFAULT 0, created_at TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS enrichment_metrics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, company TEXT,
+                metric TEXT, reported_value TEXT, normalized_value REAL,
+                normalized_unit TEXT, currency TEXT, reporting_period TEXT,
+                classification TEXT, source_type TEXT, source_name TEXT,
+                source_url TEXT, source_document_id INTEGER, evidence TEXT,
+                confidence TEXT, created_at TEXT
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_enrichment_company ON enrichment_metrics(company)")
         # Backfill normalized Indian fiscal quarters for records already in the local DB.
         for row in conn.execute("SELECT id, period, original_period FROM documents").fetchall():
             raw_period = row["original_period"] or row["period"] or ""
@@ -510,6 +533,157 @@ def process_file(upload, company, batch_id, ticker=""):
         "doc_type": result["doc_type"],
         **result,
     }
+
+
+METRIC_RULES = {
+    "Revenue": [r"(?:revenue from operations|total revenue|revenue)"],
+    "EBITDA": [r"\bEBITDA\b"],
+    "EBITDA margin": [r"\bEBITDA\s+margin\b"],
+    "Profit after tax (PAT)": [r"(?:profit after tax|\bPAT\b|net profit)"],
+    "PAT margin": [r"\bPAT\s+margin\b"],
+    "EPS": [r"(?:earnings per share|\bEPS\b)"],
+    "Gross margin": [r"\bgross\s+margin\b"],
+    "Net debt": [r"\bnet debt\b"],
+    "Operating cash flow": [r"(?:cash generated from operations|operating cash flow)"],
+    "Capital expenditure": [r"(?:capital expenditure|\bcapex\b)"],
+    "R&D expenditure": [r"(?:research and development expenditure|R&D expenditure)"],
+}
+FINANCIAL_URL_HINTS = (
+    "revenue", "ebitda", "profit", "pat", "eps", "financial results",
+    "quarter ended", "annual report", "target price", "price target",
+    "buy rating", "sell rating", "brokerage", "analyst", "margin",
+    "cash flow", "capex", "guidance", "forecast", "earnings",
+)
+
+def _number_and_unit(text, start, end):
+    snippet = text[max(0, start-90):min(len(text), end+70)]
+    match = re.search(r"(?P<currency>₹|rs\.?|inr|usd|\$)?\s*(?P<number>\(?-?\d[\d,]*(?:\.\d+)?\)?)\s*(?P<unit>crores?|cr\.?|lakhs?|lacs?|millions?|mn|billions?|bn|thousands?)?", snippet, re.I)
+    if not match:
+        return None
+    raw_num = match.group("number").replace(",", "")
+    negative = raw_num.startswith("(") and raw_num.endswith(")")
+    try:
+        value = abs(float(raw_num.strip("()")))
+    except ValueError:
+        return None
+    if negative:
+        value = -value
+    unit = (match.group("unit") or "").lower().rstrip(".")
+    currency_token = (match.group("currency") or "").lower()
+    currency = "INR" if currency_token in ("₹", "rs", "rs.", "inr") else ("USD" if currency_token in ("$", "usd") else None)
+    scale = {"crore":1,"crores":1,"cr":1,"lakh":0.01,"lakhs":0.01,"lac":0.01,"lacs":0.01,
+             "million":0.1,"millions":0.1,"mn":0.1,"billion":10,"billions":10,"bn":10,
+             "thousand":0.0001,"thousands":0.0001}.get(unit)
+    if scale is not None and currency == "INR":
+        return raw_num, value*scale, "INR crore", currency
+    if unit in ("%",):
+        return raw_num, value, "%", currency
+    return raw_num, None, unit or "reported unit", currency
+
+def extract_financial_candidates(text, company, period, source_type, source_name, source_url=None, source_document_id=None):
+    rows = []
+    for metric, patterns in METRIC_RULES.items():
+        for pattern in patterns:
+            for match in re.finditer(pattern, text or "", re.I):
+                # Prefer the first nearby numeric value; only keep evidence when a value is found.
+                start, end = match.span()
+                value_info = _number_and_unit(text, end, min(len(text), end+180))
+                if not value_info:
+                    continue
+                raw, normalized, normalized_unit, currency = value_info
+                evidence = (text[max(0,start-100):min(len(text),end+180)]).replace("\n"," ").strip()[:420]
+                rows.append({
+                    "metric": metric, "reported_value": raw,
+                    "normalized_value": normalized, "normalized_unit": normalized_unit,
+                    "currency": currency, "reporting_period": period or "Not detected",
+                    "classification": "Reported actual" if source_type == "Company document" else "Unclassified source claim",
+                    "source_type": source_type, "source_name": source_name,
+                    "source_url": source_url, "source_document_id": source_document_id,
+                    "evidence": evidence, "confidence": "Heuristic candidate",
+                })
+                break
+            if rows and rows[-1]["metric"] == metric:
+                break
+    return rows
+
+def save_enrichment(company, source_type, source_name, source_text, period, source_url=None, source_document_id=None):
+    candidates = extract_financial_candidates(source_text, company, period, source_type, source_name, source_url, source_document_id)
+    run_id = "ENR-" + datetime.now().strftime("%y%m%d-%H%M%S-%f")
+    status = "Completed" if candidates else "No metrics detected"
+    message = f"{len(candidates)} metric candidates captured." if candidates else "No supported financial metric/value pairs were detected."
+    now = datetime.now().isoformat(timespec="seconds")
+    with db() as conn:
+        conn.execute("INSERT INTO enrichment_runs(run_id,company,source_type,source_name,source_url,status,message,metrics_found,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                     (run_id,company,source_type,source_name,source_url,status,message,len(candidates),now))
+        for item in candidates:
+            conn.execute("""INSERT INTO enrichment_metrics(
+                run_id,company,metric,reported_value,normalized_value,normalized_unit,currency,
+                reporting_period,classification,source_type,source_name,source_url,
+                source_document_id,evidence,confidence,created_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (run_id,company,item["metric"],item["reported_value"],item["normalized_value"],
+             item["normalized_unit"],item["currency"],item["reporting_period"],item["classification"],
+             item["source_type"],item["source_name"],item["source_url"],item["source_document_id"],
+             item["evidence"],item["confidence"],now))
+    return run_id, candidates
+
+class _ArticleTextParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.parts=[]
+        self.skip_depth=0
+        self.skip_tags={"script","style","noscript","svg","nav","footer","header","aside"}
+    def handle_starttag(self, tag, attrs):
+        if tag in self.skip_tags: self.skip_depth += 1
+    def handle_endtag(self, tag):
+        if tag in self.skip_tags and self.skip_depth: self.skip_depth -= 1
+    def handle_data(self, data):
+        if not self.skip_depth:
+            value=data.strip()
+            if value: self.parts.append(value)
+
+def _validate_public_url(url):
+    parsed=urlparse((url or "").strip())
+    if parsed.scheme not in ("http","https") or not parsed.hostname:
+        raise ValueError("Enter a valid public http/https URL.")
+    host=parsed.hostname.lower()
+    if host in ("localhost",) or host.endswith((".local",".internal")):
+        raise ValueError("Private or local URLs are not allowed.")
+    try:
+        addresses=socket.getaddrinfo(host,None)
+        for item in addresses:
+            ip=ipaddress.ip_address(item[4][0])
+            if not ip.is_global:
+                raise ValueError("This URL resolves to a private or non-public network address.")
+    except socket.gaierror:
+        raise ValueError("The URL host could not be resolved.")
+    return parsed
+
+class _SafeRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_public_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+def fetch_article_text(url):
+    _validate_public_url(url)
+    opener=build_opener(_SafeRedirectHandler())
+    request=Request(url,headers={"User-Agent":"DocQuality360/1.0 (article research reader)","Accept":"text/html,application/pdf;q=0.9,*/*;q=0.5"})
+    with opener.open(request,timeout=12) as response:
+        final_url=response.geturl()
+        _validate_public_url(final_url)
+        content_type=response.headers.get("Content-Type","").lower()
+        payload=response.read(4*1024*1024+1)
+    if len(payload)>4*1024*1024:
+        raise ValueError("The source is larger than the 4 MB V1 retrieval limit.")
+    if "pdf" in content_type or payload[:4]==b"%PDF":
+        text, pages, encrypted=extract_pdf(payload)
+        if encrypted: raise ValueError("The linked PDF is password protected.")
+        return text, final_url, "PDF"
+    if "html" not in content_type and b"<html" not in payload[:1000].lower():
+        raise ValueError("The URL did not return a readable HTML article or PDF.")
+    parser=_ArticleTextParser()
+    parser.feed(payload.decode("utf-8",errors="replace"))
+    return " ".join(parser.parts), final_url, "Web article"
 
 def load_docs():
     with db() as conn:
@@ -904,6 +1078,91 @@ elif page == "Validation & Exceptions":
         else:
             st.dataframe(attempts, use_container_width=True, hide_index=True)
         st.info("Financial reconciliation, cross-document consistency, signatures and page-level provenance are not yet implemented; they should be added as explicit validation rules rather than inferred from these baseline flags.")
+
+
+elif page == "Enrichment Centre":
+    st.header("Enrichment Centre")
+    st.caption("V1: deterministic extraction and normalization from uploaded company reports, plus user-supplied public URLs. No LLM/API calls are made in this release.")
+    if df.empty:
+        st.info("Upload company PDFs first. Enrichment runs against documents already stored in this workspace.")
+    else:
+        eligible = df[~df["company"].isin(["Needs company assignment","Auto-detect"])]
+        companies = sorted(eligible["company"].dropna().unique().tolist())
+        if not companies:
+            st.warning("Assign uploaded documents to a company before enrichment.")
+        else:
+            company = st.selectbox("Company to enrich", companies, key="enrich_company")
+            company_docs = eligible[eligible["company"] == company]
+            periods = ["All periods"] + sorted([p for p in company_docs["period"].dropna().unique() if p and p != "Not detected"])
+            period_choice = st.selectbox("Reporting period", periods, key="enrich_period")
+            selected_docs = company_docs if period_choice == "All periods" else company_docs[company_docs["period"] == period_choice]
+            st.write(f"**Internal documents available:** {len(selected_docs)}")
+            st.caption("The V1 parser captures candidate financial values from text and retains evidence snippets. It does not yet perform OCR, robust table extraction or ground-truth accuracy scoring.")
+            if st.button("Enrich uploaded reports", type="primary", disabled=selected_docs.empty):
+                total_candidates=0
+                run_ids=[]
+                progress=st.progress(0)
+                for idx, (_, doc) in enumerate(selected_docs.iterrows(), start=1):
+                    source_path=doc.get("source_path")
+                    full_path=(BASE_DIR / source_path) if isinstance(source_path,str) and source_path else None
+                    if not full_path or not full_path.exists():
+                        continue
+                    try:
+                        text, pages, encrypted=extract_pdf(full_path.read_bytes())
+                        if encrypted: continue
+                        run_id, candidates=save_enrichment(company,"Company document",doc["filename"],text,doc["period"],source_document_id=int(doc["id"]))
+                        total_candidates += len(candidates)
+                        run_ids.append(run_id)
+                    except Exception as exc:
+                        st.warning(f"Could not enrich {doc['filename']}: {exc}")
+                    progress.progress(idx/max(len(selected_docs),1))
+                st.success(f"Internal enrichment complete: {total_candidates} metric candidates captured across {len(run_ids)} document runs.")
+                st.rerun()
+
+            st.divider()
+            st.subheader("Add an exact URL")
+            st.caption("The URL is first checked for a matching company and relevant financial content. If either check fails, it is rejected before metric extraction or any LLM processing. V1 does not call an LLM.")
+            article_url=st.text_input("Public article, announcement or research PDF URL",placeholder="https://...")
+            if st.button("Validate URL and enrich", key="enrich_url"):
+                if not article_url.strip():
+                    st.error("Paste a URL first.")
+                else:
+                    try:
+                        article_text, final_url, source_kind=fetch_article_text(article_url.strip())
+                        normalized_article=_norm_text(article_text)
+                        aliases=COMPANY_ALIASES.get(company,[company])
+                        company_match=any(re.search(r"(?<![a-z0-9])"+re.escape(_norm_text(alias))+r"(?![a-z0-9])",normalized_article) for alias in aliases if _norm_text(alias))
+                        financial_hits=[term for term in FINANCIAL_URL_HINTS if term in normalized_article]
+                        if not company_match:
+                            st.error(f"Rejected: the retrieved page does not contain a recognizable {company} reference. No metric extraction was run.")
+                        elif len(article_text.strip())<350 or len(financial_hits)<2:
+                            st.error("Rejected: the page does not contain enough relevant financial or company-analysis content. No metric extraction was run.")
+                        else:
+                            period=normalize_reporting_period(article_text,None,final_url) or "Not detected"
+                            run_id,candidates=save_enrichment(company,"User URL",final_url,article_text,period,source_url=final_url)
+                            st.success(f"Accepted {source_kind}: {len(candidates)} metric candidates captured for {company} · {period}.")
+                            if not candidates:
+                                st.warning("The source passed the company/content gate, but no supported metric/value pairs were found.")
+                    except Exception as exc:
+                        st.error(f"URL rejected or could not be read: {exc}")
+
+            with db() as conn:
+                metric_rows=pd.read_sql_query("SELECT * FROM enrichment_metrics WHERE company=? ORDER BY id DESC",(company,),conn)
+                run_rows=pd.read_sql_query("SELECT * FROM enrichment_runs WHERE company=? ORDER BY created_at DESC",(company,),conn)
+            st.divider()
+            st.subheader("Enriched financial candidates")
+            if metric_rows.empty:
+                st.info("No enrichment records yet. Run internal enrichment or add a matching public URL.")
+            else:
+                show_cols=["metric","reported_value","normalized_value","normalized_unit","reporting_period","classification","source_name","confidence"]
+                st.dataframe(metric_rows[show_cols],use_container_width=True,hide_index=True)
+                with st.expander("Evidence and source traceability"):
+                    selected_metric=st.selectbox("Inspect extracted candidate",metric_rows.index,key="evidence_metric",format_func=lambda i:f"{metric_rows.loc[i,'metric']} · {metric_rows.loc[i,'source_name']}")
+                    evidence_row=metric_rows.loc[selected_metric]
+                    st.write(f"**Evidence:** {evidence_row['evidence']}")
+                    if evidence_row.get("source_url"): st.link_button("Open source URL",evidence_row["source_url"])
+            with st.expander("Enrichment run history"):
+                st.dataframe(run_rows[["run_id","source_type","source_name","status","metrics_found","created_at"]],use_container_width=True,hide_index=True)
 
 elif page == "Company Comparison":
     st.header("Company document quality comparison")
