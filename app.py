@@ -954,35 +954,46 @@ def _financial_source_identifier(source_document_id=None, source_url=None, sourc
 def migrate_historical_enrichment_facts():
     """Backfill identities, retain provenance, and collapse pre-existing duplicate facts."""
     with db() as conn:
-            # Backfill stable fact/source identities and collapse historical duplicates.
-            historical = conn.execute("SELECT * FROM enrichment_metrics ORDER BY id").fetchall()
-            canonical_by_hash = {}
-            for old in historical:
-                fact_hash = _financial_content_hash(
-                    old["company"], old["metric"], old["reported_value"], old["normalized_value"],
-                    old["normalized_unit"], old["currency"], old["reporting_period"]
+        historical = conn.execute("SELECT * FROM enrichment_metrics ORDER BY id").fetchall()
+        canonical_by_hash = {}
+        for old in historical:
+            fact_hash = _financial_content_hash(
+                old["company"], old["metric"], old["reported_value"], old["normalized_value"],
+                old["normalized_unit"], old["currency"], old["reporting_period"]
+            )
+            source_id = _financial_source_identifier(
+                source_document_id=old["source_document_id"], source_url=old["source_url"],
+                source_name=old["source_name"], source_type=old["source_type"]
+            )
+            keep_id = canonical_by_hash.get(fact_hash)
+            if keep_id is None:
+                canonical_by_hash[fact_hash] = int(old["id"])
+                keep_id = int(old["id"])
+                conn.execute(
+                    "UPDATE enrichment_metrics SET content_hash=?, source_identifier=? WHERE id=?",
+                    (fact_hash, source_id, keep_id)
                 )
-                source_id = _financial_source_identifier(
-                    source_document_id=old["source_document_id"], source_url=old["source_url"],
-                    source_name=old["source_name"], source_type=old["source_type"]
-                )
-                keep_id = canonical_by_hash.get(fact_hash)
-                if keep_id is None:
-                    canonical_by_hash[fact_hash] = int(old["id"])
-                    keep_id = int(old["id"])
+            else:
+                statuses = {"Pending review": 0, "Reviewed": 1, "Validated": 2, "Rejected": -1}
+                current = conn.execute(
+                    "SELECT review_status FROM enrichment_metrics WHERE id=?", (keep_id,)
+                ).fetchone()
+                old_status = old["review_status"] or "Pending review"
+                current_status = (current["review_status"] if current else None) or "Pending review"
+                if statuses.get(old_status, 0) > statuses.get(current_status, 0):
                     conn.execute(
-                        "UPDATE enrichment_metrics SET content_hash=?, source_identifier=? WHERE id=?",
-                        (fact_hash, source_id, keep_id)
+                        "UPDATE enrichment_metrics SET review_status=? WHERE id=?",
+                        (old_status, keep_id)
                     )
-                else:
-                    # Preserve the strongest review state on the surviving fact.
-                    statuses = {"Pending review": 0, "Reviewed": 1, "Validated": 2, "Rejected": -1}
-                    current = conn.execute("SELECT review_status FROM enrichment_metrics WHERE id=?", (keep_id,)).fetchone()
-                    old_status = old["review_status"] or "Pending review"
-                    current_status = (current["review_status"] if current else None) or "Pending review"
-                    if statuses.get(old_status, 0) > statuses.get(current_status, 0):
-                
-    
+            conn.execute("""INSERT OR IGNORE INTO enrichment_metric_sources(
+                metric_id,source_identifier,source_type,source_name,source_url,
+                source_document_id,evidence,created_at
+            ) VALUES(?,?,?,?,?,?,?,?)""",
+            (keep_id,source_id,old["source_type"],old["source_name"],old["source_url"],
+             old["source_document_id"],old["evidence"],old["created_at"]))
+            if int(old["id"]) != keep_id:
+                conn.execute("DELETE FROM enrichment_metrics WHERE id=?", (int(old["id"]),))
+
 migrate_historical_enrichment_facts()
 
 
