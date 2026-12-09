@@ -543,7 +543,8 @@ def process_file(upload, company, batch_id, ticker=""):
 
     result = score_document(text, pages)
     original_period = result["period"]
-    metadata_period = " ".join(str(pdf_metadata.get(k) or "") for k in ("title", "subject", "creationDate", "modDate"))\n    normalized_period = normalize_reporting_period(" ".join([text, metadata_period]), original_period, upload.name) or "Not detected"
+    metadata_period = " ".join(str(pdf_metadata.get(k) or "") for k in ("title", "subject", "creationDate", "modDate"))
+    normalized_period = normalize_reporting_period(" ".join([text, metadata_period]), original_period, upload.name) or "Not detected"
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(upload.name).name)
     stored = UPLOAD_DIR / f"{digest[:12]}_{safe}"
     stored.write_bytes(data)
