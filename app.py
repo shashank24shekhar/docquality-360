@@ -287,6 +287,8 @@ def init_db():
             "metadata_score": "INTEGER",
             "traceability_score": "INTEGER",
             "document_category": "TEXT",
+            "source_origin": "TEXT",
+            "source_url": "TEXT",
         }
         for col, typ in migrations.items():
             if col not in cols:
@@ -2134,6 +2136,35 @@ elif page == "Enrichment Centre":
                         st.metric("Enrichment value added", "0/100")
                     else:
                         run_id,candidates=save_enrichment(company,"User URL",final_url,article_text,period,source_url=final_url)
+                        # Register accepted external sources in the same document repository.
+                        # A URL is a source record (not a local PDF); metric candidates
+                        # retain their run/source linkage separately.
+                        with db() as conn:
+                            existing_source = conn.execute(
+                                "SELECT id FROM documents WHERE source_url=? LIMIT 1", (final_url,)
+                            ).fetchone()
+                            if existing_source:
+                                source_document_id = int(existing_source["id"])
+                                conn.execute(
+                                    "UPDATE documents SET company=?, period=?, doc_type=?, source_origin=? WHERE id=?",
+                                    (company, period, f"External {source_kind}", "Enrichment Centre URL", source_document_id)
+                                )
+                            else:
+                                conn.execute("""
+                                    INSERT INTO documents (
+                                        filename, company, period, doc_type, pages, characters,
+                                        revenue, pat, extraction_status, quality_score, exceptions,
+                                        source_hash, processed_at, original_period, source_path,
+                                        batch_id, quality_bucket, document_category, source_origin, source_url
+                                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                """, (
+                                    final_url, company, period, f"External {source_kind}", None,
+                                    len(article_text), "Not detected", "Not detected", "Source captured",
+                                    None, "External source; figures remain unverified pending review",
+                                    None, datetime.now().isoformat(timespec="seconds"), period, None,
+                                    None, "External source", "Financial / Business",
+                                    "Enrichment Centre URL", final_url
+                                ))
                         distinct_metrics = len({item["metric"] for item in candidates})
                         value_score = min(100, 20 + (20 if period != "Not detected" else 0) + min(distinct_metrics, 6) * 10)
                         st.success(f"Accepted {source_kind}: {len(candidates)} metric candidates captured.")
@@ -2224,8 +2255,19 @@ else:  # Document Explorer
         company_filter = ["All companies"] + sorted(df["company"].dropna().unique().tolist())
         selected_company = st.selectbox("Company", company_filter)
         view = df if selected_company == "All companies" else df[df["company"] == selected_company]
+        repository_cols = ["id","filename","company","source_origin","batch_id","doc_type","period","quality_score","quality_bucket","document_category"]
+        repository_view = view.copy()
+        if "source_origin" not in repository_view.columns:
+            repository_view["source_origin"] = "Document upload"
+        repository_view["source_origin"] = repository_view["source_origin"].fillna("Document upload")
+        if "source_url" in repository_view.columns:
+            repository_view["filename"] = repository_view.apply(
+                lambda row: row["filename"] if not row.get("source_url") else row["filename"],
+                axis=1
+            )
+        repository_cols = [c for c in repository_cols if c in repository_view.columns]
         st.dataframe(
-            view[["id","filename","company","batch_id","doc_type","period","quality_score","quality_bucket","document_category"]],
+            repository_view[repository_cols],
             use_container_width=True, hide_index=True,
         )
         doc_id = st.selectbox("Inspect a document", view["id"].tolist(), format_func=lambda x: f"#{x} · {view.loc[view.id==x,'filename'].iloc[0]}")
