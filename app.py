@@ -1380,8 +1380,33 @@ elif page == "Company Snapshot":
                                 "Source document": str(doc.get("filename") or ""),
                             })
 
+            # Deep Search/enrichment values supplement upload-stage extraction.
+            # Pending candidates inform this provisional score only; the updated score
+            # below remains restricted to Reviewed/Validated records.
+            if not snapshot_all.empty:
+                for _, metric_row in snapshot_all.iterrows():
+                    metric_name = canonical_financial_metric(metric_row.get("metric"))
+                    if metric_name not in ("Revenue", "Profit after tax (PAT)"):
+                        continue
+                    period_text = str(metric_row.get("reporting_period") or "")
+                    period_key = _snapshot_period_key(period_text)
+                    numeric_value = pd.to_numeric(metric_row.get("normalized_value"), errors="coerce")
+                    if period_key is None or pd.isna(numeric_value):
+                        continue
+                    upload_rows.append({
+                        "Metric": metric_name,
+                        "Extracted value": str(metric_row.get("reported_value") or numeric_value),
+                        "Period": period_text,
+                        "_period_key": period_key,
+                        "_numeric": float(numeric_value),
+                        "_doc_id": 1000000000 + int(metric_row.get("id", 0) or 0),
+                        "Source document": str(metric_row.get("source_name") or "Enrichment source"),
+                        "_review_status": str(metric_row.get("review_status") or "Pending review"),
+                    })
+
             if upload_rows:
                 upload_df = pd.DataFrame(upload_rows)
+                upload_df = upload_df.sort_values("_doc_id").drop_duplicates(subset=["Metric", "_period_key"], keep="last")
                 display_upload = upload_df if snapshot_period == "All periods" else upload_df[upload_df["_period_key"] == _snapshot_period_key(snapshot_period)]
                 if not display_upload.empty:
                     st.dataframe(display_upload[["Metric", "Extracted value", "Period", "Source document"]], use_container_width=True, hide_index=True)
