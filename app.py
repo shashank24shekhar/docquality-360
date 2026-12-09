@@ -82,50 +82,66 @@ def detect_company_from_content(filename, text):
 
 
 def normalize_reporting_period(text, detected_period=None):
-    """Indian FY: Apr-Jun Q1, Jul-Sep Q2, Oct-Dec Q3, Jan-Mar Q4."""
-    source = " ".join(x for x in [detected_period or "", (text or "")[:20000]] if x)
+    """Return only FY YYYY, FYNN QN, or None using the Indian April-March FY."""
+    source = " ".join(x for x in [detected_period or "", (text or "")[:30000]] if x)
     low = source.lower()
-    explicit = re.search(r"\bfy\s*(\d{2,4})\s*[-/]?\s*q\s*([1-4])\b", low)
-    if not explicit:
-        explicit = re.search(r"\bq\s*([1-4])\s*[-/]?\s*fy\s*(\d{2,4})\b", low)
-        if explicit:
-            q, year = int(explicit.group(1)), int(explicit.group(2))
-        else:
-            q = year = None
-    else:
-        year, q = int(explicit.group(1)), int(explicit.group(2))
-    if year is not None:
-        fy_label = str(year)[-2:] if year >= 100 else f"{year:02d}"
-        return f"FY{fy_label} Q{q}"
 
-    # Prefer explicit quarter-ended dates; then month/year references.
+    # Explicit quarter formats: FY27 Q1, FY 2027-Q2, Q3 FY27.
+    q_match = re.search(r"\bfy\s*(\d{2,4})\s*[-/]?\s*q\s*([1-4])\b", low)
+    if q_match:
+        fy_num, quarter = int(q_match.group(1)), int(q_match.group(2))
+        fy_num = fy_num if fy_num >= 100 else 2000 + fy_num
+        return f"FY{str(fy_num)[-2:]} Q{quarter}"
+    q_match = re.search(r"\bq\s*([1-4])\s*[-/]?\s*fy\s*(\d{2,4})\b", low)
+    if q_match:
+        quarter, fy_num = int(q_match.group(1)), int(q_match.group(2))
+        fy_num = fy_num if fy_num >= 100 else 2000 + fy_num
+        return f"FY{str(fy_num)[-2:]} Q{quarter}"
+
+    # Full-year labels: FY 2027, FY27, FY 2026-27, 2026-27 financial year.
+    fy_match = re.search(r"\bfy\s*(20\d{2})\s*[-/]\s*(\d{2,4})\b", low)
+    if fy_match:
+        end_year = int(fy_match.group(2))
+        if end_year < 100:
+            end_year = (int(fy_match.group(1)) // 100) * 100 + end_year
+        return f"FY {end_year}"
+    fy_match = re.search(r"\bfy\s*(20\d{2})\b", low)
+    if fy_match:
+        return f"FY {int(fy_match.group(1))}"
+    fy_match = re.search(r"\bfy\s*(\d{2})\b", low)
+    if fy_match:
+        return f"FY {2000 + int(fy_match.group(1))}"
+
+    # Date/month-to-quarter mapping. Apr-Jun Q1, Jul-Sep Q2,
+    # Oct-Dec Q3, Jan-Mar Q4; FY is the year in which March falls.
+    month_map = {m.lower(): i for i, m in enumerate(
+        ["January", "February", "March", "April", "May", "June",
+         "July", "August", "September", "October", "November", "December"], 1
+    )}
+    month_map.update({k[:3]: v for k, v in list(month_map.items())})
+
     date_patterns = [
-        r"\b(?:quarter|period)\s+ended\s+(\d{1,2})\s+([a-z]{3,9})\s+(20\d{2})",
-        r"\b(?:quarter|period)\s+ended\s+([a-z]{3,9})\s+(\d{1,2}),?\s+(20\d{2})",
+        r"\b(?:quarter|period)\s+ended\s+(\d{1,2})\s+([a-z]{3,9})\s+(20\d{2})\b",
+        r"\b(?:quarter|period)\s+ended\s+([a-z]{3,9})\s+(\d{1,2}),?\s+(20\d{2})\b",
         r"\b(\d{1,2})[- /]([a-z]{3,9})[- /](20\d{2})\b",
         r"\b([a-z]{3,9})\s+(20\d{2})\b",
     ]
-    month_map = {m.lower(): i for i,m in enumerate(["January","February","March","April","May","June","July","August","September","October","November","December"],1)}
-    month_map.update({k[:3]:v for k,v in list(month_map.items())})
-    found = None
     for idx, pattern in enumerate(date_patterns):
-        m = re.search(pattern, low)
-        if not m:
+        match = re.search(pattern, low)
+        if not match:
             continue
-        groups = m.groups()
-        month_token = groups[1] if idx in (0,2) else groups[0]
-        year_token = groups[2] if idx in (0,2) else groups[2] if idx == 1 else groups[1]
+        groups = match.groups()
+        month_token = groups[1] if idx in (0, 2) else groups[0]
+        year_token = groups[2] if idx in (0, 1, 2) else groups[1]
         month = month_map.get(month_token[:3])
-        if month and year_token:
-            found = (month, int(year_token))
-            break
-    if not found:
-        return None
-    month, year = found
-    q = ((month - 4) % 12) // 3 + 1
-    fy_end = year + 1 if month >= 4 else year
-    return f"FY{str(fy_end)[-2:]} Q{q}"
+        if not month:
+            continue
+        year = int(year_token)
+        quarter = ((month - 4) % 12) // 3 + 1
+        fy_end = year + 1 if month >= 4 else year
+        return f"FY{str(fy_end)[-2:]} Q{quarter}"
 
+    return None
 
 def detect_company_mismatch(filename, text, selected_company):
     """Detect clear tracked-company conflicts using filename and extracted PDF text."""
@@ -258,8 +274,8 @@ def init_db():
         # Backfill normalized Indian fiscal quarters for records already in the local DB.
         for row in conn.execute("SELECT id, period, original_period FROM documents").fetchall():
             raw_period = row["original_period"] or row["period"] or ""
-            normalized = normalize_reporting_period(raw_period, raw_period)
-            if normalized and normalized != row["period"]:
+            normalized = normalize_reporting_period(raw_period, raw_period) or "Not detected"
+            if normalized != (row["period"] or "Not detected"):
                 conn.execute(
                     "UPDATE documents SET original_period=COALESCE(original_period, ?), period=? WHERE id=?",
                     (raw_period, normalized, row["id"]),
@@ -439,7 +455,7 @@ def process_file(upload, company, batch_id, ticker=""):
 
     result = score_document(text, pages)
     original_period = result["period"]
-    normalized_period = normalize_reporting_period(text, original_period) or original_period
+    normalized_period = normalize_reporting_period(text, original_period) or "Not detected"
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(upload.name).name)
     stored = UPLOAD_DIR / f"{digest[:12]}_{safe}"
     stored.write_bytes(data)
