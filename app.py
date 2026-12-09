@@ -62,36 +62,44 @@ def company_alias_catalog():
     return catalog
 
 
-def detect_company_from_content(filename, text):
-    """Resolve a company using filename and repeated mentions in the PDF text."""
+def detect_company_from_content(filename, text, metadata=None):
+    """Resolve company from filename, embedded PDF metadata and prominent PDF text."""
     catalog = company_alias_catalog()
-    full_text = text or ""
+    metadata = metadata or {}
     filename_text = _norm_text(Path(filename).stem)
-    opening_text = _norm_text(full_text[:12000])
-    full_haystack = _norm_text(full_text)
-    haystack = filename_text + " " + full_haystack
+    metadata_text = _norm_text(" ".join(str(metadata.get(k) or "") for k in ("title", "subject", "author", "keywords")))
+    opening_text = _norm_text((text or "")[:16000])
+    full_text = _norm_text(text or "")
     hits = []
     for company, aliases in catalog.items():
         best = 0
+        evidence = []
         for alias in set(aliases + [company]):
             token = _norm_text(alias)
             if len(token) < 4:
                 continue
-            count = len(re.findall(r"(?<![a-z0-9])" + re.escape(token) + r"(?![a-z0-9])", haystack))
-            if count:
-                # Prefer filename and opening-page evidence over incidental mentions later.
-                opening_count = len(re.findall(r"(?<![a-z0-9])" + re.escape(token) + r"(?![a-z0-9])", opening_text))
-                filename_count = len(re.findall(r"(?<![a-z0-9])" + re.escape(token) + r"(?![a-z0-9])", filename_text))
-                weighted = count + (filename_count * 12) + (opening_count * 3)
-                best = max(best, weighted)
+            pattern = r"(?<![a-z0-9])" + re.escape(token) + r"(?![a-z0-9])"
+            filename_count = len(re.findall(pattern, filename_text))
+            metadata_count = len(re.findall(pattern, metadata_text))
+            opening_count = len(re.findall(pattern, opening_text))
+            full_count = len(re.findall(pattern, full_text))
+            score = filename_count * 14 + metadata_count * 16 + opening_count * 6 + min(max(full_count-opening_count, 0), 5)
+            if score > best:
+                best = score
+                evidence = [label for count, label in ((filename_count,"filename"),(metadata_count,"PDF metadata"),(opening_count,"opening pages"),(full_count-opening_count,"body text")) if count]
         if best:
-            hits.append((best, company))
-    hits.sort(reverse=True)
+            hits.append((best, company, evidence))
+    hits.sort(key=lambda item: item[0], reverse=True)
     if not hits:
-        return None, "No known company alias found"
+        return None, "No known company alias found in filename, PDF metadata or content"
     if len(hits) > 1 and hits[0][0] == hits[1][0]:
-        return None, "Ambiguous company mentions: " + ", ".join(x[1] for x in hits if x[0] == hits[0][0])
-    return hits[0][1], f"Matched company aliases ({hits[0][0]} signals)"
+        return None, "Ambiguous company evidence: " + ", ".join(x[1] for x in hits if x[0] == hits[0][0])
+    # A lone incidental mention deep in the document is not enough to auto-assign.
+    if hits[0][0] < 6:
+        return None, "Company evidence is too weak; manual assignment required"
+    if len(hits) > 1 and hits[1][0] >= hits[0][0] * 0.8:
+        return None, "Conflicting company evidence: " + ", ".join(x[1] for x in hits[:2])
+    return hits[0][1], "Matched from " + ", ".join(hits[0][2])
 
 
 def normalize_reporting_period(text, detected_period=None, filename=None):
@@ -333,7 +341,8 @@ init_db()
 def extract_pdf(data):
     with fitz.open(stream=data, filetype="pdf") as pdf:
         texts = [p.get_text("text") or "" for p in pdf]
-        return "\n".join(texts), len(pdf), pdf.is_encrypted
+        metadata = pdf.metadata or {}
+        return "\n".join(texts), len(pdf), pdf.is_encrypted, metadata
 
 
 def detect_type(text):
@@ -479,7 +488,7 @@ def process_file(upload, company, batch_id, ticker=""):
     digest = hashlib.sha256(data).hexdigest()
 
     try:
-        text, pages, encrypted = extract_pdf(data)
+        text, pages, encrypted, pdf_metadata = extract_pdf(data)
     except Exception as exc:
         msg = f"Could not read this PDF: {exc}"
         log_attempt(upload.name, company, digest, "Error", msg)
@@ -517,7 +526,7 @@ def process_file(upload, company, batch_id, ticker=""):
         log_attempt(upload.name, company, digest, "Company mismatch", mismatch_message)
         return {"outcome": "Company mismatch", "message": mismatch_message}
 
-    detected_company, detection_note = detect_company_from_content(upload.name, text)
+    detected_company, detection_note = detect_company_from_content(upload.name, text, pdf_metadata)
     if company == "Auto-detect":
         # Keep ambiguous files in the repository so users can assign them manually.
         storage_company = detected_company or "Needs company assignment"
@@ -534,7 +543,7 @@ def process_file(upload, company, batch_id, ticker=""):
 
     result = score_document(text, pages)
     original_period = result["period"]
-    normalized_period = normalize_reporting_period(text, original_period, upload.name) or "Not detected"
+    metadata_period = " ".join(str(pdf_metadata.get(k) or "") for k in ("title", "subject", "creationDate", "modDate"))\n    normalized_period = normalize_reporting_period(" ".join([text, metadata_period]), original_period, upload.name) or "Not detected"
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(upload.name).name)
     stored = UPLOAD_DIR / f"{digest[:12]}_{safe}"
     stored.write_bytes(data)
@@ -743,7 +752,7 @@ def fetch_article_text(url):
     if len(payload)>4*1024*1024:
         raise ValueError("The source is larger than the 4 MB V1 retrieval limit.")
     if "pdf" in content_type or payload[:4]==b"%PDF":
-        text, pages, encrypted=extract_pdf(payload)
+        text, pages, encrypted, _metadata=extract_pdf(payload)
         if encrypted: raise ValueError("The linked PDF is password protected.")
         return text, final_url, "PDF"
     if "html" not in content_type and b"<html" not in payload[:1000].lower():
@@ -751,6 +760,24 @@ def fetch_article_text(url):
     parser=_ArticleTextParser()
     parser.feed(payload.decode("utf-8",errors="replace"))
     return " ".join(parser.parts), final_url, "Web article"
+
+def reset_all_workspace_data():
+    """Clear all user-generated workspace records and uploaded PDFs; retain schema and app code."""
+    with db() as conn:
+        for table in ("enrichment_metrics", "enrichment_runs", "document_attempts", "documents", "batches", "custom_metric_catalog"):
+            conn.execute(f"DELETE FROM {table}")
+        for table in ("documents", "document_attempts", "enrichment_metrics"):
+            conn.execute(f"DELETE FROM sqlite_sequence WHERE name=?", (table,))
+    for path in UPLOAD_DIR.iterdir():
+        if path.is_file() or path.is_symlink():
+            path.unlink()
+        elif path.is_dir():
+            import shutil
+            shutil.rmtree(path)
+    for key in list(st.session_state.keys()):
+        if key.startswith(("enrichment_", "snapshot_", "overview_", "upload_", "workspace_")):
+            del st.session_state[key]
+
 
 def load_docs():
     with db() as conn:
@@ -802,6 +829,14 @@ if navigation_target in workspace_pages:
 page = st.sidebar.radio("Workspace", workspace_pages, key="workspace_page")
 st.sidebar.divider()
 st.sidebar.caption("POC · Rule-based baseline scoring")
+with st.sidebar.expander("⚠️ Reset workspace data"):
+    st.warning("Permanently deletes all uploaded PDFs, document records, processing attempts, batches, enrichment runs, extracted metrics, URL history and custom metric definitions from this local workspace.")
+    reset_confirmation = st.text_input("Type RESET ALL DATA to confirm", key="reset_all_data_confirmation")
+    if st.button("Delete all workspace data", type="primary", disabled=reset_confirmation != "RESET ALL DATA", use_container_width=True):
+        reset_all_workspace_data()
+        st.session_state["reset_all_data_confirmation"] = ""
+        st.success("Workspace data cleared. The application and company configuration remain available.")
+        st.rerun()
 
 st.title("DocQuality 360")
 st.caption("Measure the quality and readiness of document collections.")
