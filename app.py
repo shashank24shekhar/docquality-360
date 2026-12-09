@@ -1194,7 +1194,7 @@ elif page == "Company Snapshot":
                 st.dataframe(diagnostic[["metric","reported_value","normalized_value","normalized_unit","reporting_period","Review status","Confidence score","source_name","confidence","evidence"]], use_container_width=True, hide_index=True)
 
             st.divider()
-            st.subheader("Company assessment")
+            st.subheader(f"{selected_snapshot_company} · Company financial assessment")
             if snapshot_period != "All periods":
                 st.info("Select All periods to assess trends. A single period cannot establish direction of travel.")
             elif reviewed.empty:
