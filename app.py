@@ -1322,9 +1322,19 @@ if page == "Overview":
 
     with db() as conn:
         enrichment_view = pd.read_sql_query(
-            """SELECT DISTINCT company, reporting_period, metric
-               FROM enrichment_metrics
-               WHERE source_type IN ('Enrichment Centre', 'User URL')""",
+            """SELECT DISTINCT m.company, m.reporting_period, m.metric
+               FROM enrichment_metrics AS m
+               WHERE EXISTS (
+                   SELECT 1
+                   FROM enrichment_metric_sources AS src
+                   JOIN enrichment_runs AS run
+                     ON run.source_type = src.source_type
+                    AND run.source_name = src.source_name
+                    AND run.company LIKE '%' || m.company || '%'
+                   WHERE src.metric_id = m.id
+                     AND src.source_type IN ('Enrichment Centre', 'User URL')
+                     AND run.status IN ('Completed', 'No metrics detected')
+               )""",
             conn,
         )
     metric_catalogue_size = max(len(all_metric_rules()), 1)
