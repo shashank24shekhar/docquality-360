@@ -255,6 +255,15 @@ def init_db():
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_docs_hash ON documents(source_hash)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_docs_company ON documents(company)")
+        # Backfill normalized Indian fiscal quarters for records already in the local DB.
+        for row in conn.execute("SELECT id, period, original_period FROM documents").fetchall():
+            raw_period = row["original_period"] or row["period"] or ""
+            normalized = normalize_reporting_period(raw_period, raw_period)
+            if normalized and normalized != row["period"]:
+                conn.execute(
+                    "UPDATE documents SET original_period=COALESCE(original_period, ?), period=? WHERE id=?",
+                    (raw_period, normalized, row["id"]),
+                )
 
 
 init_db()
@@ -415,10 +424,8 @@ def process_file(upload, company, batch_id, ticker=""):
 
     detected_company, detection_note = detect_company_from_content(upload.name, text)
     if company == "Auto-detect":
-        if not detected_company:
-            log_attempt(upload.name, "Needs company assignment", digest, "Needs company assignment", detection_note)
-            return {"outcome": "Needs company assignment", "message": detection_note}
-        storage_company = detected_company
+        # Keep ambiguous files in the repository so users can assign them manually.
+        storage_company = detected_company or "Needs company assignment"
     else:
         # A user-selected collection is authoritative unless clear conflicting evidence exists.
         if detected_company and detected_company != company:
