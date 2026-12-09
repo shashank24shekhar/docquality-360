@@ -828,6 +828,10 @@ navigation_target = st.session_state.pop("workspace_navigation_target", None)
 if navigation_target in workspace_pages:
     st.session_state["workspace_page"] = navigation_target
 page = st.sidebar.radio("Workspace", workspace_pages, key="workspace_page")
+# Clear the one-time reset confirmation after the user navigates to another page.
+if st.session_state.get("reset_all_data_done") and page != st.session_state.get("reset_completed_page", page):
+    st.session_state.pop("reset_all_data_done", None)
+    st.session_state.pop("reset_completed_page", None)
 st.sidebar.divider()
 st.sidebar.caption("POC · Rule-based baseline scoring")
 with st.sidebar.expander("⚠️ Reset workspace data"):
@@ -838,10 +842,15 @@ with st.sidebar.expander("⚠️ Reset workspace data"):
     if st.button("Delete all workspace data", type="primary", disabled=(reset_confirmation != "RESET ALL DATA" or st.session_state.get("reset_all_data_done", False)), use_container_width=True):
         reset_all_workspace_data()
         st.session_state["reset_all_data_done"] = True
+        st.session_state["reset_completed_page"] = page
         st.rerun()
 
 st.title("DocQuality 360")
 st.caption("Measure the quality and readiness of document collections.")
+if page != "Overview":
+    if st.button("← Back to Overview", key="back_to_overview_global"):
+        st.session_state["workspace_navigation_target"] = "Overview"
+        st.rerun()
 
 df = load_docs()
 
@@ -1077,7 +1086,7 @@ if page == "Overview":
             else:
                 company_view["average_confidence"] = None
                 company_view["low_confidence_candidates"] = 0
-            company_view["average_confidence"] = company_view["average_confidence"].round(0)
+            company_view["average_confidence"] = pd.to_numeric(company_view["average_confidence"], errors="coerce").round(0)
             company_view["low_confidence_candidates"] = company_view["low_confidence_candidates"].fillna(0).astype(int)
             company_view["confidence score"] = company_view["average_confidence"].apply(lambda x: f"{int(x)}/100" if pd.notna(x) else "N/A")
             company_view["low-confidence candidates"] = company_view["low_confidence_candidates"]
