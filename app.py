@@ -398,74 +398,171 @@ st.caption("Measure the quality and readiness of document collections.")
 df = load_docs()
 
 if page == "Overview":
-    st.header("Document intelligence observability")
-    st.write(
-        "A single workspace to assess the quality, completeness and readiness of company "
-        "documents — from original PDF intake through extraction, enrichment and validation."
-    )
+    st.header("Company intelligence quality pipeline")
+    st.caption("See how source documents become structured, normalized and decision-ready company information.")
 
-    with st.expander("Platform architecture · from PDF to quality-assessed data", expanded=True):
-        st.caption("A staged processing model. The current POC implements baseline PDF text extraction and heuristic checks; later stages are the target architecture.")
-        stages = st.columns(4)
-        stage_data = [
-            ("01 · Original PDF", "Source document", "PDF intake, file identity, duplicate detection and secure storage."),
-            ("02 · V1 Extraction", "Content extraction", "Text and page extraction, text density, table signals, scan detection and OCR routing."),
-            ("03 · V2 Enrichment", "Context & entities", "Company/entity resolution, reporting period, document type and financial field candidates."),
-            ("04 · V3 Validation", "Normalize & validate", "Standardized fields, consistency rules, exceptions, provenance and retrieval readiness."),
-        ]
-        for col, item in zip(stages, stage_data):
-            with col:
-                st.markdown("**" + item[0] + "**")
-                st.markdown("#### " + item[1])
-                st.caption(item[2])
-        st.info("Output: quality-assessed, traceable documents ready for downstream search and retrieval. The architecture describes intended stages; it does not imply that every capability is implemented today.")
+    # Dashboard styling
+    st.markdown("""
+    <style>
+    .dq-stage {border:1px solid #dbe4f0;border-radius:13px;padding:13px 14px;background:linear-gradient(145deg,#ffffff,#f5f8ff);min-height:118px}
+    .dq-stage small {color:#64748b;font-weight:650;letter-spacing:.03em}
+    .dq-stage h3 {margin:.25rem 0 .15rem 0;font-size:1.15rem}
+    .dq-stage p {color:#64748b;font-size:.82rem;margin:0}
+    .dq-score {border:1px solid #dbe4f0;border-radius:14px;padding:14px;background:#fff;min-height:132px}
+    .dq-score .label {font-size:.86rem;color:#475569;font-weight:700}
+    .dq-score .score {font-size:2rem;line-height:1.25;font-weight:800;color:#0f172a}
+    .dq-score .hint {font-size:.78rem;color:#64748b}
+    .dq-muted {color:#64748b;font-size:.82rem}
+    </style>
+    """, unsafe_allow_html=True)
+
+    # Scope selector
+    companies = ["All companies"] + sorted(df["company"].dropna().unique().tolist()) if not df.empty else ["All companies"]
+    selected_company = st.selectbox("Company collection", companies, key="overview_company")
+    overview_df = df if selected_company == "All companies" else df[df["company"] == selected_company]
+    if not overview_df.empty:
+        periods = ["All reporting periods"] + sorted([p for p in overview_df["period"].dropna().unique().tolist() if p and p != "Not detected"])
+    else:
+        periods = ["All reporting periods"]
+    selected_period = st.selectbox("Reporting period", periods, key="overview_period")
+    if selected_period != "All reporting periods":
+        overview_df = overview_df[overview_df["period"] == selected_period]
+
+    # Pipeline strip
+    pipe = st.columns([1, .12, 1, .12, 1, .12, 1])
+    pipeline = [
+        ("01 · DOCUMENT INTAKE","Original PDFs","Financials · presentations · transcripts"),
+        ("02 · EXTRACTION","V1 · Capture","Text · pages · key metric candidates"),
+        ("03 · ENRICHMENT","V2 · Normalize","Currency · units · periods · entities"),
+        ("04 · VALIDATION","V3 · Quality","Completeness · consistency · provenance"),
+    ]
+    for idx, (label, title, desc) in enumerate(pipeline):
+        with pipe[idx*2]:
+            st.markdown(f'<div class="dq-stage"><small>{label}</small><h3>{title}</h3><p>{desc}</p></div>', unsafe_allow_html=True)
+        if idx < 3:
+            with pipe[idx*2+1]:
+                st.markdown("<div style='text-align:center;padding-top:36px;color:#64748b;font-size:1.4rem'>→</div>", unsafe_allow_html=True)
+
+    st.markdown("")
+    total = len(overview_df)
+    if total:
+        upload_score = pd.to_numeric(overview_df["quality_score"], errors="coerce").dropna().mean()
+        chars = pd.to_numeric(overview_df["characters"], errors="coerce").fillna(0)
+        pages = pd.to_numeric(overview_df["pages"], errors="coerce").fillna(0).clip(lower=1)
+        chars_per_page = chars / pages
+        # Transparent extraction proxy: text availability/density plus basic financial-field capture.
+        text_signal = (chars_per_page.clip(0, 1800) / 1800) * 60
+        revenue_found = overview_df["revenue"].fillna("").str.lower().ne("not detected").astype(int)
+        pat_found = overview_df["pat"].fillna("").str.lower().ne("not detected").astype(int)
+        extraction_proxy = (text_signal.mean() + revenue_found.mean()*20 + pat_found.mean()*20)
+        extraction_proxy = max(0, min(100, extraction_proxy))
+        upload_score = float(upload_score) if pd.notna(upload_score) else None
+    else:
+        upload_score = None
+        extraction_proxy = None
+
+    score_cols = st.columns(4)
+    score_cards = [
+        ("Upload score", f"{upload_score:.0f}/100" if upload_score is not None else "—", "Current document-quality baseline", "Document readability & completeness"),
+        ("Extraction score", f"{extraction_proxy:.0f}/100" if extraction_proxy is not None else "—", "Prototype proxy · text + Revenue/PAT capture", "Not a verified extraction-accuracy score"),
+        ("Enrichment score", "Not scored", "Normalization engine not implemented", "Will score currency, units, periods & mapping"),
+        ("Validation score", "Not scored", "Validation rules not implemented", "Will score consistency & provenance"),
+    ]
+    for col, (label, value, hint, foot) in zip(score_cols, score_cards):
+        with col:
+            st.markdown(f'<div class="dq-score"><div class="label">{label}</div><div class="score" style="font-size:1.65rem">{value}</div><div class="hint">{hint}</div><div class="dq-muted">{foot}</div></div>', unsafe_allow_html=True)
+
+    st.markdown("")
+    chart_col, metrics_col = st.columns([2.15,1])
+    with chart_col:
+        st.subheader("Quality improvement across the pipeline")
+        if total and upload_score is not None and extraction_proxy is not None:
+            stage_chart = pd.DataFrame({
+                "Stage": ["Upload · document quality", "Extraction · coverage proxy"],
+                "Score": [round(upload_score,1), round(extraction_proxy,1)],
+            })
+            fig = px.line(stage_chart, x="Stage", y="Score", markers=True, range_y=[0,100], text="Score")
+            fig.update_traces(line=dict(width=4), marker=dict(size=12), textposition="top center")
+            fig.update_layout(height=330, margin=dict(l=15,r=15,t=25,b=65), yaxis_title="Score / 100", xaxis_title="", showlegend=False)
+            st.plotly_chart(fig, use_container_width=True)
+            st.caption("Only stages with measurable signals are plotted. Enrichment and validation will appear once those capabilities and stage-level records are implemented.")
+        else:
+            st.info("Upload company documents to start measuring stage-level quality. The chart will populate as soon as the first PDFs are processed.")
+        st.caption("Upload score uses the current rule-based document quality score. Extraction score is an illustrative POC proxy based on text density and whether Revenue/PAT candidates were found; it is not ground-truth accuracy.")
+
+    with metrics_col:
+        st.subheader("Collection snapshot")
+        st.metric("Documents in view", total)
+        st.metric("Companies represented", overview_df["company"].nunique() if total else 0)
+        if total:
+            revenue_n = int(overview_df["revenue"].fillna("").str.lower().ne("not detected").sum())
+            pat_n = int(overview_df["pat"].fillna("").str.lower().ne("not detected").sum())
+            st.metric("Revenue candidates", f"{revenue_n}/{total}")
+            st.metric("PAT candidates", f"{pat_n}/{total}")
+        else:
+            st.metric("Revenue candidates", "—")
+            st.metric("PAT candidates", "—")
 
     st.divider()
-    st.subheader("Collection health")
-    total_docs = len(df)
-    unique_companies = int(df["company"].dropna().nunique()) if total_docs and "company" in df else 0
-    avg_score = round(pd.to_numeric(df["quality_score"], errors="coerce").mean(), 1) if total_docs and "quality_score" in df else 0
-    poor_count = int((df["quality_bucket"] == "Poor").sum()) if total_docs and "quality_bucket" in df else 0
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Documents processed", f"{total_docs:,}")
-    k2.metric("Companies represented", f"{unique_companies:,}")
-    k3.metric("Average document score", f"{avg_score}/100" if total_docs else "—")
-    k4.metric("Needs attention", f"{poor_count:,}", help="Documents currently in the Poor quality bucket under heuristic baseline rules.")
+    left, middle, right = st.columns([1.15,1,1.35])
+    with left:
+        st.subheader("Tracked metrics for company analysis")
+        metrics_catalogue = pd.DataFrame([
+            ("Revenue", "₹ crore", "Core"),
+            ("Revenue growth", "% YoY / QoQ", "Core"),
+            ("EBITDA", "₹ crore", "Core"),
+            ("EBITDA margin", "%", "Core"),
+            ("Profit after tax (PAT)", "₹ crore", "Core"),
+            ("PAT margin", "%", "Core"),
+            ("EPS (basic / diluted)", "₹ per share", "Core"),
+            ("Gross margin", "%", "Useful"),
+            ("Net debt / (cash)", "₹ crore", "Useful"),
+            ("Operating cash flow", "₹ crore", "Useful"),
+            ("Capital expenditure", "₹ crore", "Useful"),
+            ("R&D expenditure", "₹ crore", "Useful"),
+        ], columns=["Metric","Canonical unit","Priority"])
+        st.dataframe(metrics_catalogue, use_container_width=True, hide_index=True, height=340)
+        st.caption("Initial metric catalogue for listed-company analysis. We can extend it for broker estimates, valuation and peer comparisons.")
 
-    if total_docs:
-        left, right = st.columns(2)
-        with left:
-            st.markdown("**Quality distribution**")
-            if "quality_bucket" in df:
-                bucket_order = ["Good", "Average", "Poor"]
-                bucket_counts = df["quality_bucket"].value_counts().reindex(bucket_order, fill_value=0).rename_axis("Quality").reset_index(name="Documents")
-                st.plotly_chart(px.bar(bucket_counts, x="Quality", y="Documents", color="Quality", category_orders={"Quality": bucket_order}), use_container_width=True)
-        with right:
-            st.markdown("**Average quality dimensions**")
-            dim_cols = ["readability_score", "completeness_score", "metadata_score", "traceability_score"]
-            if all(c in df.columns for c in dim_cols):
-                dim_df = pd.DataFrame({
-                    "Dimension": ["Readability", "Completeness", "Metadata", "Traceability"],
-                    "Average score": [pd.to_numeric(df[c], errors="coerce").mean() for c in dim_cols],
-                })
-                st.plotly_chart(px.bar(dim_df, x="Dimension", y="Average score", range_y=[0,100]), use_container_width=True)
+    with middle:
+        st.subheader("Company-wise document quality")
+        if total:
+            company_view = overview_df.groupby("company", as_index=False).agg(
+                documents=("id","count"), average_score=("quality_score","mean")
+            ).sort_values("average_score", ascending=False)
+            company_view["average_score"] = company_view["average_score"].round(1)
+            st.dataframe(company_view, use_container_width=True, hide_index=True, height=340)
+        else:
+            st.info("Company scorecards will appear after uploads.")
 
-        st.subheader("Company collection coverage")
-        if "company" in df.columns:
-            company_summary = df.groupby("company", dropna=False).agg(
-                documents=("id", "count"),
-                average_score=("quality_score", "mean")
-            ).reset_index()
-            company_summary["average_score"] = company_summary["average_score"].round(1)
-            st.dataframe(company_summary.sort_values("documents", ascending=False), use_container_width=True, hide_index=True)
-
+    with right:
         st.subheader("Recent documents")
-        recent_cols = [c for c in ["filename", "company", "doc_type", "period", "quality_score", "quality_bucket", "processed_at"] if c in df.columns]
-        st.dataframe(df[recent_cols].head(8), use_container_width=True, hide_index=True)
-    else:
-        st.info("No documents have been processed yet. Start by uploading a company-specific PDF batch.")
+        if total:
+            recent_cols = [c for c in ["filename","company","doc_type","period","quality_score","quality_bucket"] if c in overview_df.columns]
+            st.dataframe(overview_df[recent_cols].head(8), use_container_width=True, hide_index=True, height=340)
+        else:
+            st.info("Your recent PDFs will appear here after upload.")
 
-    st.caption("Scoring note: current scores are transparent rule-based proxies based on extracted text and metadata cues. They are not measured OCR accuracy, factual correctness or a labelled ground-truth quality assessment.")
+    with st.expander("Metric normalization policy · how values will become comparable"):
+        st.markdown("""
+        - **Currency:** retain reported currency and convert to a common reporting currency (initially INR) using a dated FX rate; never overwrite the source value.
+        - **Scale:** normalize lakh, crore, thousand, million and billion into canonical units.
+        - **Period:** retain fiscal period, duration (quarter / half-year / full-year) and as-of date.
+        - **Per-share values:** preserve currency and share basis; do not scale EPS as a company-level amount.
+        - **Provenance:** store source document, page, reported label, original value, normalized value and extraction confidence.
+        - **Comparability:** distinguish reported actuals, management guidance, broker estimates and consensus; never mix them silently.
+        """)
+
+    with st.expander("Platform architecture · V1 extraction → V2 enrichment → V3 validation"):
+        st.markdown("""
+        **V1 · Extraction:** read PDF text, detect tables / scanned pages, capture candidate financial values and retain page references.
+
+        **V2 · Enrichment:** resolve company and metric aliases, map values to canonical metrics, normalize currency / scale / units, and attach reporting-period context.
+
+        **V3 · Validation:** check required-field coverage, period alignment, arithmetic relationships, cross-document consistency and source traceability.
+
+        These are target capabilities. The current POC only provides baseline PDF text extraction and heuristic document scoring.
+        """)
 
 elif page == "Upload Documents":
     st.header("Build a document collection")
