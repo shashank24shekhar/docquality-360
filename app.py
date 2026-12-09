@@ -529,7 +529,8 @@ elif page == "Upload Documents":
         st.dataframe(batches, use_container_width=True, hide_index=True)
 
 elif page == "Extraction Analytics":
-    st.header("Document quality dashboard")
+    st.header("Extraction & document quality analytics")
+    st.caption("Current extraction signals are derived from extracted text and page counts. OCR confidence, true table extraction and page-level coverage are not instrumented yet.")
     if df.empty:
         st.info("Upload a document batch to start exploring quality scores.")
     else:
@@ -548,6 +549,13 @@ elif page == "Extraction Analytics":
 
         st.caption(f"Showing {len(view)} documents. Change the batch, company or bucket filters to explore different combinations.")
         total = len(view)
+        if total:
+            st.subheader("Extraction signals")
+            signal_cols = st.columns(3)
+            signal_cols[0].metric("Pages processed", int(pd.to_numeric(view["pages"], errors="coerce").fillna(0).sum()))
+            signal_cols[1].metric("Extracted characters", f"{int(pd.to_numeric(view['characters'], errors='coerce').fillna(0).sum()):,}")
+            avg_chars = pd.to_numeric(view["characters"], errors="coerce").div(pd.to_numeric(view["pages"], errors="coerce").replace(0, pd.NA)).mean()
+            signal_cols[2].metric("Avg. characters / page", f"{avg_chars:,.0f}" if pd.notna(avg_chars) else "—")
         avg = round(view["quality_score"].mean(), 1) if total else 0
         good = int((view["quality_bucket"] == "Good").sum())
         average = int((view["quality_bucket"] == "Average").sum())
