@@ -1345,6 +1345,28 @@ elif page == "Company Snapshot":
         snapshot = snapshot_all if snapshot_period == "All periods" else snapshot_all[snapshot_all["reporting_period"] == snapshot_period]
         docs_view = company_docs if snapshot_period == "All periods" else company_docs[company_docs["period"].astype(str) == snapshot_period]
 
+        # Always render the uploaded source layer independently of enrichment.
+        st.subheader("Uploaded source documents")
+        if docs_view.empty:
+            st.info("No uploaded documents are tagged to this reporting period. Check the document period in Document Explorer.")
+        else:
+            source_cols = [c for c in [
+                "filename", "period", "doc_type", "revenue", "pat",
+                "extraction_status", "quality_bucket", "processed_at"
+            ] if c in docs_view.columns]
+            source_view = docs_view[source_cols].copy().rename(columns={
+                "filename": "Source document",
+                "period": "Reporting period",
+                "doc_type": "Document type",
+                "revenue": "Revenue captured at upload",
+                "pat": "PAT captured at upload",
+                "extraction_status": "Extraction status",
+                "quality_bucket": "Document quality",
+                "processed_at": "Uploaded / processed",
+            })
+            st.dataframe(source_view, use_container_width=True, hide_index=True)
+            st.caption("These are original upload-stage results. They remain visible whether enrichment finds additional metrics or not.")
+
         def _snapshot_period_key(value):
             match = re.search(r"FY\s*(\d{2,4})\s*[- ]?\s*Q([1-4])|Q([1-4])\s*[- ]?\s*FY\s*(\d{2,4})", str(value), re.I)
             if not match:
@@ -1449,7 +1471,17 @@ elif page == "Company Snapshot":
         st.divider()
         st.subheader("Enriched and reviewed financial information")
         if snapshot.empty:
-            st.info("No enrichment observations yet. The preliminary document data above is still available; run Enrichment Centre to add more financial metrics and improve the assessment.")
+            if snapshot_all.empty:
+                st.info("No enrichment observations are saved for this company yet. This does not affect the uploaded source documents shown above.")
+            else:
+                other_periods = sorted(snapshot_all["reporting_period"].dropna().astype(str).unique().tolist())
+                st.info(
+                    f"No enrichment observations match {snapshot_period}. "
+                    f"There are {len(snapshot_all)} enrichment record(s) for this company in other or differently labelled periods: "
+                    + (", ".join(other_periods) if other_periods else "period not identified")
+                    + ". Original upload-stage data remains available above."
+                )
+                st.caption("Check the reporting-period labels and review status in the Enrichment Centre. A period mismatch does not remove the uploaded document data.")
         else:
             status = snapshot["review_status"].fillna("Pending review")
             reviewed = snapshot[status.isin(["Reviewed", "Validated"])].copy()
