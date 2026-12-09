@@ -1330,11 +1330,9 @@ if page == "Overview":
                    SELECT 1
                    FROM enrichment_metric_sources AS src
                    JOIN enrichment_runs AS run
-                     ON lower(trim(run.source_type)) = lower(trim(src.source_type))
-                    AND lower(trim(run.source_name)) = lower(trim(src.source_name))
-                    AND lower(trim(run.company)) = lower(trim(m.company))
+                     ON lower(trim(run.source_name)) = lower(trim(src.source_name))
+                    AND lower(trim(run.company)) LIKE '%' || lower(trim(m.company)) || '%'
                    WHERE src.metric_id = m.id
-                     AND lower(trim(src.source_type)) IN ('enrichment centre', 'user url')
                      AND lower(trim(run.status)) IN ('completed', 'no metrics detected')
                )""",
             conn,
