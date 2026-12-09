@@ -507,6 +507,10 @@ def canonical_financial_metric(name):
         return "EBITDA"
     if any(x in value for x in ("pat margin", "profit after tax margin", "net profit margin")):
         return "PAT margin"
+    if "pat before exceptional" in value or "profit before exceptional" in value:
+        return "PAT before exceptional item"
+    if any(x in value for x in ("pat after exceptional", "profit after exceptional")):
+        return "Profit after tax (PAT)"
     if any(x in value for x in ("pat", "profit after tax", "profit for the period", "net profit")):
         return "Profit after tax (PAT)"
     if any(x in value for x in ("revenue", "turnover", "sales")):
