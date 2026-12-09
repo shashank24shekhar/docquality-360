@@ -1157,9 +1157,9 @@ elif page == "Enrichment Centre":
         st.write(f"**Internal documents available:** {len(selected_docs)}")
         st.caption("The V1 parser captures candidate financial values from text and retains evidence snippets. It does not yet perform OCR, robust table extraction or ground-truth accuracy scoring.")
 
-        with st.expander("＋ Add more company documents", expanded=False):
+        with st.expander("＋ Add more documents", expanded=False):
             additional_files = st.file_uploader(
-                "Upload additional PDFs for this company",
+                "Upload additional PDF documents",
                 type=["pdf"], accept_multiple_files=True, key="enrichment_additional_files",
                 help="These files are added to the selected company's document collection and become available for enrichment.",
             )
@@ -1173,7 +1173,7 @@ elif page == "Enrichment Centre":
             )
             if is_general_collection:
                 st.caption("General collection uses the existing company-detection logic: filename and PDF text are checked to assign each document to a recognized company. Unmatched or ambiguous documents are kept for manual assignment.")
-            if st.button("Add documents to this company", key="enrichment_add_documents", disabled=not additional_files):
+            if st.button("Add documents", key="enrichment_add_documents", disabled=not additional_files):
                 progress_bar = st.progress(0, text="Starting document processing…")
                 current_file = st.empty()
 
@@ -1198,14 +1198,23 @@ elif page == "Enrichment Centre":
 
         upload_result = st.session_state.pop("enrichment_upload_result", None)
         if upload_result:
-            destination_label = "the general collection (company auto-detection)" if is_general_collection else company
             st.success(
                 f"Batch {upload_result['batch_id']} processed: "
-                f"{upload_result['added']} of {upload_result['total']} PDF(s) added to {destination_label}."
+                f"{upload_result['added']} of {upload_result['total']} PDF(s) successfully added."
             )
             for filename, result in upload_result["outcomes"]:
                 outcome = result.get("outcome", "Error")
                 message = result.get("message", "No processing details were returned.")
+                if outcome in ("Good", "Average", "Poor"):
+                    detected_company = result.get("company")
+                    detected_period = result.get("period")
+                    details = []
+                    if detected_company and detected_company not in ("Auto-detect", "Needs company assignment"):
+                        details.append(f"Company: {detected_company}")
+                    if detected_period and detected_period != "Not detected":
+                        details.append(f"Reporting period: {detected_period}")
+                    if details:
+                        message = " · ".join(details) + f" · {message}"
                 if outcome == "Good":
                     st.success(f"{filename}: {message}")
                 elif outcome in ("Average", "Poor", "Duplicate", "Needs review", "Company mismatch"):
