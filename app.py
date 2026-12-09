@@ -1190,26 +1190,20 @@ st.sidebar.divider()
 st.sidebar.caption("POC · Rule-based baseline scoring")
 with st.sidebar.expander("⚠️ Reset workspace data"):
     st.warning("Permanently deletes all uploaded PDFs, document records, processing attempts, batches, enrichment runs, extracted metrics, URL history and custom metric definitions from this local workspace.")
-    reset_confirmation = st.text_input("Type RESET ALL DATA to confirm", key="reset_all_data_confirmation")
-    reset_password = st.text_input("Reset password", type="password", key="reset_all_data_password")
     if st.session_state.get("reset_all_data_done"):
         st.success("Workspace data has been cleared. The application and company configuration remain available.")
-    reset_ready = (
-        reset_confirmation == "RESET ALL DATA"
-        and bool(reset_password)
-        and not st.session_state.get("reset_all_data_done", False)
-    )
-    if st.button("Delete all workspace data", type="primary", disabled=not reset_ready, use_container_width=True):
-        if verify_reset_password(reset_password):
-            reset_all_workspace_data()
-            st.session_state["reset_all_data_password"] = ""
-            st.session_state["reset_all_data_confirmation"] = ""
-            st.session_state["reset_all_data_done"] = True
-            st.session_state["reset_completed_page"] = page
-            st.rerun()
-        else:
-            st.session_state["reset_all_data_password"] = ""
-            st.error("Incorrect reset password. Workspace data was not changed.")
+    else:
+        reset_confirmation = st.text_input("Type RESET ALL DATA to confirm", key="reset_all_data_confirmation")
+        reset_password = st.text_input("Reset password", type="password", key="reset_all_data_password")
+        reset_ready = reset_confirmation == "RESET ALL DATA" and bool(reset_password)
+        if st.button("Delete all workspace data", type="primary", disabled=not reset_ready, use_container_width=True):
+            if verify_reset_password(reset_password):
+                reset_all_workspace_data()
+                st.session_state["reset_all_data_done"] = True
+                st.session_state["reset_completed_page"] = page
+                st.rerun()
+            else:
+                st.error("Incorrect reset password. Workspace data was not changed. Please re-enter the password.")
 
 st.title("DocQuality 360")
 st.caption("Measure the quality and readiness of document collections.")
