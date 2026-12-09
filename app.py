@@ -793,7 +793,7 @@ def process_file(upload, company, batch_id, ticker=""):
     if storage_company not in ("Auto-detect", "Needs company assignment"):
         try:
             _, auto_candidates = save_enrichment(
-                storage_company, "Company document", upload.name, text,
+                storage_company, "Upload-stage scan", upload.name, text,
                 normalized_period, source_document_id=int(inserted_document_id)
             )
             auto_enrichment_message = (
@@ -1307,7 +1307,9 @@ if page == "Overview":
 
     with db() as conn:
         enrichment_view = pd.read_sql_query(
-            "SELECT DISTINCT company, reporting_period, metric FROM enrichment_metrics",
+            """SELECT DISTINCT company, reporting_period, metric
+               FROM enrichment_metrics
+               WHERE source_type IN ('Enrichment Centre', 'User URL')""",
             conn,
         )
     metric_catalogue_size = max(len(all_metric_rules()), 1)
@@ -2062,7 +2064,7 @@ elif page == "Enrichment Centre":
                     if encrypted: continue
                     document_company = doc["company"] if is_general_collection else company
                     enrichment_period = normalize_reporting_period(" ".join([text, " ".join(str(pdf_metadata.get(k) or "") for k in ("title","subject","creationDate","modDate"))]), doc["period"], doc["filename"]) or doc["period"]
-                    run_id, candidates=save_enrichment(document_company,"Company document",doc["filename"],text,enrichment_period,source_document_id=int(doc["id"]))
+                    run_id, candidates=save_enrichment(document_company,"Enrichment Centre",doc["filename"],text,enrichment_period,source_document_id=int(doc["id"]))
                     total_candidates += len(candidates)
                     captured_metric_names.update(item["metric"] for item in candidates)
                     run_ids.append(run_id)
