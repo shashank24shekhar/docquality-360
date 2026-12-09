@@ -528,7 +528,7 @@ elif page == "Upload Documents":
     else:
         st.dataframe(batches, use_container_width=True, hide_index=True)
 
-elif page == "Quality Dashboard":
+elif page == "Extraction Analytics":
     st.header("Document quality dashboard")
     if df.empty:
         st.info("Upload a document batch to start exploring quality scores.")
@@ -586,6 +586,58 @@ elif page == "Quality Dashboard":
             st.download_button("Export selected document scores (CSV)", display.to_csv(index=False), "docquality_selected_scores.csv", "text/csv")
         else:
             st.warning("No documents match the selected filters. Try selecting more buckets or another batch.")
+
+elif page == "Metadata & Enrichment":
+    st.header("Metadata & enrichment")
+    st.caption("Coverage of fields currently detected by the POC. Detection is heuristic and is not a verified extraction-accuracy measure.")
+    if df.empty:
+        st.info("Upload documents to view metadata coverage.")
+    else:
+        total = len(df)
+        meta_cols = st.columns(4)
+        period_found = int((df["period"].fillna("").str.lower() != "not detected").sum())
+        type_found = int((df["doc_type"].fillna("") != "Other / Unclassified").sum())
+        revenue_found = int((df["revenue"].fillna("").str.lower() != "not detected").sum())
+        pat_found = int((df["pat"].fillna("").str.lower() != "not detected").sum())
+        meta_cols[0].metric("Reporting period detected", f"{period_found}/{total}")
+        meta_cols[1].metric("Document type classified", f"{type_found}/{total}")
+        meta_cols[2].metric("Revenue candidate found", f"{revenue_found}/{total}")
+        meta_cols[3].metric("PAT candidate found", f"{pat_found}/{total}")
+        coverage = pd.DataFrame({
+            "Field": ["Reporting period", "Document type", "Revenue candidate", "PAT candidate"],
+            "Documents with value": [period_found, type_found, revenue_found, pat_found],
+        })
+        st.plotly_chart(px.bar(coverage, x="Field", y="Documents with value"), use_container_width=True)
+        st.subheader("Metadata review queue")
+        st.dataframe(df[["filename","company","period","doc_type","revenue","pat"]], use_container_width=True, hide_index=True)
+
+elif page == "Validation & Exceptions":
+    st.header("Validation & exceptions")
+    st.caption("Issues currently recorded by the POC: heuristic document flags, duplicate attempts, unreadable PDFs and company mismatches.")
+    if df.empty:
+        st.info("No processed documents to validate yet.")
+    else:
+        exception_docs = df[df["exceptions"].fillna("").str.strip() != ""]
+        a,b,c = st.columns(3)
+        a.metric("Documents with recorded notes", len(exception_docs))
+        a.metric("Poor quality documents", int((df["quality_bucket"] == "Poor").sum()))
+        try:
+            with db() as conn:
+                attempts = pd.read_sql_query("SELECT filename, company, outcome, reason, attempted_at FROM document_attempts ORDER BY id DESC", conn)
+        except Exception:
+            attempts = pd.DataFrame()
+        c.metric("Upload attempts", len(attempts))
+        st.subheader("Document-level findings")
+        if exception_docs.empty:
+            st.success("No document-level notes recorded.")
+        else:
+            st.dataframe(exception_docs[["filename","company","quality_score","quality_bucket","exceptions"]], use_container_width=True, hide_index=True)
+        st.subheader("Upload and processing attempts")
+        if attempts.empty:
+            st.info("No failed, duplicate or review attempts have been logged.")
+        else:
+            st.dataframe(attempts, use_container_width=True, hide_index=True)
+        st.info("Financial reconciliation, cross-document consistency, signatures and page-level provenance are not yet implemented; they should be added as explicit validation rules rather than inferred from these baseline flags.")
 
 elif page == "Company Comparison":
     st.header("Company document quality comparison")
