@@ -352,6 +352,34 @@ def find_field(text, patterns):
     return None
 
 
+def metric_confidence_score(row):
+    """Transparent evidence-completeness heuristic; not a calibrated probability."""
+    score = 35
+    evidence = str(row.get("evidence") or "").strip()
+    unit = str(row.get("normalized_unit") or "").strip().lower()
+    period = str(row.get("reporting_period") or "").strip()
+    value = row.get("normalized_value")
+    if len(evidence) >= 100:
+        score += 20
+    elif len(evidence) >= 40:
+        score += 10
+    if pd.notna(value):
+        score += 15
+    if unit and unit not in ("reported unit", "none", "nan"):
+        score += 15
+    if period and period.lower() != "not detected":
+        score += 15
+    return min(100, score)
+
+
+def confidence_label(score):
+    if score >= 80:
+        return "High"
+    if score >= 60:
+        return "Medium"
+    return "Low"
+
+
 def score_document(text, pages):
     """Return transparent component scores and diagnostics."""
     chars = len(text.strip())
@@ -1000,6 +1028,22 @@ if page == "Overview":
                 company_view["enrichment_runs"] = 0
                 company_view["metrics_captured"] = 0
                 company_view["last_enriched"] = None
+            with db() as conn:
+                confidence_rows = pd.read_sql_query("SELECT company, evidence, normalized_unit, normalized_value, reporting_period FROM enrichment_metrics", conn)
+            if not confidence_rows.empty:
+                confidence_rows["confidence_score"] = confidence_rows.apply(metric_confidence_score, axis=1)
+                confidence_summary = confidence_rows.groupby("company", as_index=False).agg(
+                    average_confidence=("confidence_score", "mean"),
+                    low_confidence_candidates=("confidence_score", lambda x: int((x < 60).sum())),
+                )
+                company_view = company_view.merge(confidence_summary, on="company", how="left")
+            else:
+                company_view["average_confidence"] = None
+                company_view["low_confidence_candidates"] = 0
+            company_view["average_confidence"] = company_view["average_confidence"].round(0)
+            company_view["low_confidence_candidates"] = company_view["low_confidence_candidates"].fillna(0).astype(int)
+            company_view["confidence score"] = company_view["average_confidence"].apply(lambda x: f"{int(x)}/100" if pd.notna(x) else "N/A")
+            company_view["low-confidence candidates"] = company_view["low_confidence_candidates"]
             company_view["enrichment_runs"] = company_view["enrichment_runs"].fillna(0).astype(int)
             company_view["metrics_captured"] = company_view["metrics_captured"].fillna(0).astype(int)
             company_view["enrichment_status"] = company_view.apply(
@@ -1099,7 +1143,8 @@ elif page == "Company Snapshot":
                 friendly["Period"] = friendly["reporting_period"].replace({"Not detected":"Period not identified"})
                 friendly["Source"] = friendly["source_name"]
                 friendly["Review status"] = friendly["review_status"]
-                st.dataframe(friendly[["Metric","Reported value","Period","Source","Review status"]], use_container_width=True, hide_index=True)
+                friendly["Confidence score"] = friendly.apply(metric_confidence_score, axis=1).astype(int).astype(str) + "/100"
+                st.dataframe(friendly[["Metric","Reported value","Period","Source","Review status","Confidence score"]], use_container_width=True, hide_index=True)
                 with st.expander("Historical performance"):
                     st.dataframe(friendly[["Metric","Reported value","Period","Source"]], use_container_width=True, hide_index=True)
 
@@ -1118,6 +1163,8 @@ elif page == "Company Snapshot":
                     st.markdown(f"**Extracted value:** {candidate['reported_value']} {candidate['normalized_unit'] or ''}")
                     st.markdown(f"**Reporting period:** {candidate['reporting_period']}")
                     st.markdown(f"**Candidate unit:** {candidate['normalized_unit'] or 'Not identified'}")
+                    candidate_confidence = metric_confidence_score(candidate)
+                    st.metric("Heuristic confidence", f"{candidate_confidence}/100", confidence_label(candidate_confidence))
                 with right:
                     st.markdown("**Evidence snippet**")
                     st.write(candidate["evidence"] or "No evidence snippet stored.")
@@ -1143,7 +1190,8 @@ elif page == "Company Snapshot":
             with st.expander(f"Extraction diagnostics · {len(pending)} pending · {len(rejected)} rejected"):
                 diagnostic = snapshot.copy()
                 diagnostic["Review status"] = diagnostic["review_status"].fillna("Pending review")
-                st.dataframe(diagnostic[["metric","reported_value","normalized_value","normalized_unit","reporting_period","Review status","source_name","confidence","evidence"]], use_container_width=True, hide_index=True)
+                diagnostic["Confidence score"] = diagnostic.apply(metric_confidence_score, axis=1)
+                st.dataframe(diagnostic[["metric","reported_value","normalized_value","normalized_unit","reporting_period","Review status","Confidence score","source_name","confidence","evidence"]], use_container_width=True, hide_index=True)
 
             st.divider()
             st.subheader("Company assessment")
