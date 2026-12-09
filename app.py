@@ -1623,10 +1623,10 @@ elif page == "Enrichment Centre":
                 if not full_path or not full_path.exists():
                     continue
                 try:
-                    text, pages, encrypted=extract_pdf(full_path.read_bytes())
+                    text, pages, encrypted, pdf_metadata=extract_pdf(full_path.read_bytes())
                     if encrypted: continue
                     document_company = doc["company"] if is_general_collection else company
-                    run_id, candidates=save_enrichment(document_company,"Company document",doc["filename"],text,doc["period"],source_document_id=int(doc["id"]))
+                    enrichment_period = normalize_reporting_period(" ".join([text, " ".join(str(pdf_metadata.get(k) or "") for k in ("title","subject","creationDate","modDate"))]), doc["period"], doc["filename"]) or doc["period"]\n                    run_id, candidates=save_enrichment(document_company,"Company document",doc["filename"],text,enrichment_period,source_document_id=int(doc["id"]))
                     total_candidates += len(candidates)
                     captured_metric_names.update(item["metric"] for item in candidates)
                     run_ids.append(run_id)
