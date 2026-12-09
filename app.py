@@ -497,6 +497,34 @@ def save_deep_search_candidates(findings):
         conn.execute("UPDATE enrichment_runs SET metrics_found=? WHERE run_id=?", (saved, run_id))
     return saved
 
+
+def canonical_financial_metric(name):
+    """Map source-specific labels to stable metric families without losing source labels."""
+    value = re.sub(r"\s+", " ", str(name or "").strip().lower())
+    if any(x in value for x in ("ebitda margin", "operating ebitda margin")):
+        return "EBITDA margin"
+    if "ebitda" in value:
+        return "EBITDA"
+    if any(x in value for x in ("pat margin", "profit after tax margin", "net profit margin")):
+        return "PAT margin"
+    if any(x in value for x in ("pat", "profit after tax", "profit for the period", "net profit")):
+        return "Profit after tax (PAT)"
+    if any(x in value for x in ("revenue", "turnover", "sales")):
+        return "Revenue"
+    if "earnings per share" in value or value == "eps":
+        return "EPS"
+    if "gross margin" in value:
+        return "Gross margin"
+    if "net debt" in value or "net borrowings" in value:
+        return "Net debt"
+    if "operating cash flow" in value or "cash generated from operations" in value or "cash flow from operating" in value:
+        return "Operating cash flow"
+    if "capital expenditure" in value or "capex" in value:
+        return "Capital expenditure"
+    if "research and development" in value or "r&d" in value:
+        return "R&D expenditure"
+    return str(name or "").strip()
+
 def detect_type(text):
     low = text.lower()
     for name, hints in TYPE_HINTS.items():
@@ -1499,44 +1527,65 @@ elif page == "Company Snapshot":
                     "EPS": ("EPS trend", 10, True),
                     "R&D expenditure": ("R&D context", 10, None),
                 }
+                reviewed_history["_canonical_metric"] = reviewed_history["metric"].apply(canonical_financial_metric)
                 dimension_scores = {}
                 enriched_comparisons = []
                 for metric_name, (dimension, weight, positive_direction) in metric_config.items():
-                    rows = reviewed_history[reviewed_history["metric"] == metric_name].copy()
-                    rows = rows.sort_values("created_at").drop_duplicates(subset=["_period_key"], keep="last")
+                    rows = reviewed_history[reviewed_history["_canonical_metric"] == metric_name].copy()
+                    rows = rows.sort_values(["created_at", "id"]).drop_duplicates(subset=["_period_key"], keep="last")
                     values = {row["_period_key"]: row["normalized_value"] for _, row in rows.iterrows()}
                     current = values.get(target_key)
                     if current is None:
                         continue
+
+                    # A financial health assessment combines absolute condition (where
+                    # meaningful) with direction of change. It is not just a growth score.
+                    level_score = None
+                    if metric_name == "EBITDA margin":
+                        level_score = 100 if current >= 20 else 70 if current >= 12 else 40 if current >= 6 else 15
+                    elif metric_name == "PAT margin":
+                        level_score = 100 if current >= 10 else 70 if current >= 5 else 40 if current >= 0 else 0
+                    elif metric_name == "Operating cash flow":
+                        level_score = 100 if current > 0 else 0
+                    elif metric_name == "Net debt":
+                        level_score = 70 if current <= 0 else 40
+                    if level_score is not None:
+                        dimension_scores.setdefault(dimension, []).append(level_score)
+                        enriched_comparisons.append({"Metric": metric_name, "Comparison": "Current level", "Change": f"{current:g}", "Trend score": f"{level_score}/100"})
+
                     prev_q = (target_key[0] - 1, 4) if target_key[1] == 1 else (target_key[0], target_key[1] - 1)
                     prev_y = (target_key[0] - 1, target_key[1])
-                    scores = []
+                    trend_scores = []
                     for label, prior_key in (("QoQ", prev_q), ("YoY", prev_y)):
                         prior = values.get(prior_key)
                         if prior is None or prior == 0:
                             continue
                         change = (current - prior) / abs(prior) * 100
-                        score = 50 if positive_direction is None or abs(change) <= 5 else (100 if (change > 0) == positive_direction else 0)
-                        scores.append(score)
+                        if positive_direction is None:
+                            score = 50
+                        else:
+                            score = 50 if abs(change) <= 5 else (100 if (change > 0) == positive_direction else 0)
+                        trend_scores.append(score)
                         enriched_comparisons.append({"Metric": metric_name, "Comparison": label, "Change": f"{change:+.1f}%", "Trend score": f"{score}/100"})
-                    if scores:
-                        dimension_scores.setdefault(dimension, []).append(sum(scores) / len(scores))
+                    if trend_scores:
+                        dimension_scores.setdefault(dimension, []).append(sum(trend_scores) / len(trend_scores))
 
                 weights = {"Revenue": 20, "Profitability & margins": 25, "Operating cash flow": 20, "Net debt trend": 15, "EPS trend": 10, "R&D context": 10}
                 available_weight = sum(weights[name] for name in dimension_scores)
                 if available_weight < 40:
-                    st.info("Not enough reviewed trend data to calculate an updated Financial Health Score. The initial upload-stage score remains available above.")
+                    st.info("Not enough reviewed trend or financial-condition data to calculate an updated Financial Health Score. Review more metrics or add comparable periods. The initial upload-stage score remains available above.")
                 else:
                     dimension_values = {name: sum(values) / len(values) for name, values in dimension_scores.items()}
                     updated_score = sum(dimension_values[name] * weights[name] for name in dimension_values) / available_weight
                     updated_label = "Strong financial health" if updated_score >= 80 else "Good financial health · some watchpoints" if updated_score >= 65 else "Average / mixed financial health" if updated_score >= 40 else "Weak financial health"
-                    score_delta = f"{updated_score - preliminary_score:+.0f} points vs initial" if preliminary_score is not None else None
-                    st.metric("Updated Financial Health Score", f"{updated_score:.0f}/100", delta=score_delta or updated_label)
-                    st.caption(f"Reviewed trend coverage: {available_weight}% of weighted dimensions for {target_period}. Missing dimensions are excluded and available weights are rescaled.")
+                    score_delta = f"{updated_score - preliminary_score:+.0f} points vs initial" if preliminary_score is not None else updated_label
+                    st.metric("Updated Financial Health Score", f"{updated_score:.0f}/100", delta=score_delta)
+                    st.caption(f"Reviewed financial-condition and trend coverage: {available_weight}% of weighted dimensions for {target_period}. Missing dimensions are excluded and available weights are rescaled.")
                     if enriched_comparisons:
                         st.dataframe(pd.DataFrame(enriched_comparisons), use_container_width=True, hide_index=True)
                     st.dataframe(pd.DataFrame([{"Financial health dimension": name, "Score": f"{value:.0f}/100"} for name, value in dimension_values.items()]), use_container_width=True, hide_index=True)
-                    st.caption("R&D expenditure is contextual and is not automatically treated as positive or negative. This is an experimental trend-based score; review the underlying figures and business context.")
+                    st.caption("The score combines trend direction with absolute margin/cash-flow condition where meaningful. It is an experimental analytical indicator, not an investment recommendation. Confirm units and source context.")
+
 
 
 elif page == "Upload Documents":
