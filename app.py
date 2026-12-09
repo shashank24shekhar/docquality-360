@@ -865,19 +865,46 @@ if page == "Overview":
             "SELECT DISTINCT company, reporting_period, metric FROM enrichment_metrics",
             conn,
         )
+    metric_catalogue_size = max(len(all_metric_rules()), 1)
     if not enrichment_view.empty:
         enrichment_view = enrichment_view[enrichment_view["company"].isin(overview_df["company"].unique())]
         if selected_period != "All reporting periods":
             enrichment_view = enrichment_view[enrichment_view["reporting_period"] == selected_period]
-        enrichment_score = min(100, round(enrichment_view["metric"].nunique() / max(len(METRIC_RULES), 1) * 100)) if not enrichment_view.empty else None
+
+    # Do not show a misleading portfolio score when some companies have no enrichment.
+    # For a single company, show its own metric coverage. For All companies, require
+    # every company in the current dashboard scope to have at least one saved metric.
+    scope_companies = sorted({
+        company for company in overview_df["company"].dropna().unique().tolist()
+        if company not in ("Needs company assignment", "Auto-detect")
+    }) if not overview_df.empty else []
+    company_metric_counts = (
+        enrichment_view.groupby("company")["metric"].nunique().to_dict()
+        if not enrichment_view.empty else {}
+    )
+    enriched_scope_companies = [c for c in scope_companies if company_metric_counts.get(c, 0) > 0]
+    all_scope_companies_enriched = bool(scope_companies) and len(enriched_scope_companies) == len(scope_companies)
+    if selected_company == "All companies":
+        if all_scope_companies_enriched:
+            company_coverage = [min(100, round(company_metric_counts[c] / metric_catalogue_size * 100)) for c in scope_companies]
+            enrichment_score = round(sum(company_coverage) / len(company_coverage))
+            enrichment_foot = f"All {len(scope_companies)} companies enriched · average {sum(company_metric_counts[c] for c in scope_companies)} metric types across company records · coverage, not accuracy"
+            enrichment_hint = "Average per-company metric coverage"
+        else:
+            enrichment_score = None
+            enrichment_foot = f"{len(enriched_scope_companies)} of {len(scope_companies)} companies enriched · portfolio score shown when all are enriched"
+            enrichment_hint = "Complete enrichment for every company to see portfolio score"
     else:
-        enrichment_score = None
+        selected_count = company_metric_counts.get(selected_company, 0)
+        enrichment_score = min(100, round(selected_count / metric_catalogue_size * 100)) if selected_count else None
+        enrichment_hint = "Tracked metric coverage for selected company"
+        enrichment_foot = f"{selected_count} of {metric_catalogue_size} metric types captured · coverage, not accuracy" if selected_count else "No saved enrichment metrics for this company"
 
     score_cols = st.columns(4)
     score_cards = [
         ("Upload score", f"{upload_score:.0f}/100" if upload_score is not None else "—", "Current document-quality baseline", "Document readability & completeness"),
         ("Extraction score", f"{extraction_proxy:.0f}/100" if extraction_proxy is not None else "—", "Prototype proxy · text + Revenue/PAT capture", "Not a verified extraction-accuracy score"),
-        ("Enrichment score", f"{enrichment_score}/100" if enrichment_score is not None else "—", "Tracked metric coverage across enriched sources", f"{enrichment_view['metric'].nunique() if enrichment_score is not None else 0} of {len(METRIC_RULES)} metric types captured · not accuracy"),
+        ("Enrichment score", f"{enrichment_score}/100" if enrichment_score is not None else "N/A", enrichment_hint, enrichment_foot),
         ("Validation score", "WIP", "Validation rules not implemented", "Consistency & provenance checks planned"),
     ]
     for col, (label, value, hint, foot) in zip(score_cols, score_cards):
