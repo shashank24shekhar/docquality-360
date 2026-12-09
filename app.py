@@ -419,7 +419,7 @@ def deep_search_financial_documents(documents):
                 for idx, line in enumerate(lines):
                     if not any(re.search(pattern, line, re.I) for pattern in patterns):
                         continue
-                    context = " ".join(lines[max(0, idx-1):min(len(lines), idx+3)])
+                    context = " ".join(lines[idx:min(len(lines), idx+3)])
                     # Capture numeric values in the same line or adjacent context.
                     numeric = re.search(r"(?:₹|Rs\.?|INR)?\s*([-+]?\d[\d,]*(?:\.\d+)?)\s*(crore|cr\.?|lakh|million|billion|%)?", context, re.I)
                     if not numeric:
