@@ -556,7 +556,7 @@ FINANCIAL_URL_HINTS = (
 )
 
 def _number_and_unit(text, start, end):
-    snippet = text[max(0, start-90):min(len(text), end+70)]
+    snippet = text[start:min(len(text), end+180)]
     match = re.search(r"(?P<currency>₹|rs\.?|inr|usd|\$)?\s*(?P<number>\(?-?\d[\d,]*(?:\.\d+)?\)?)\s*(?P<unit>crores?|cr\.?|lakhs?|lacs?|millions?|mn|billions?|bn|thousands?)?", snippet, re.I)
     if not match:
         return None
@@ -1147,8 +1147,8 @@ elif page == "Enrichment Centre":
                         st.error(f"URL rejected or could not be read: {exc}")
 
             with db() as conn:
-                metric_rows=pd.read_sql_query("SELECT * FROM enrichment_metrics WHERE company=? ORDER BY id DESC",(company,),conn)
-                run_rows=pd.read_sql_query("SELECT * FROM enrichment_runs WHERE company=? ORDER BY created_at DESC",(company,),conn)
+                metric_rows=pd.read_sql_query("SELECT * FROM enrichment_metrics WHERE company=? ORDER BY id DESC",conn,params=(company,))
+                run_rows=pd.read_sql_query("SELECT * FROM enrichment_runs WHERE company=? ORDER BY created_at DESC",conn,params=(company,))
             st.divider()
             st.subheader("Enriched financial candidates")
             if metric_rows.empty:
