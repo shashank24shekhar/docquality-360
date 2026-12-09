@@ -1165,9 +1165,8 @@ elif page == "Company Snapshot":
             if pending_ids:
                 selected_id = st.selectbox("Choose a candidate to review", pending_ids, format_func=lambda x: f"{pending.loc[pending['id']==x,'metric'].iloc[0]} · {pending.loc[pending['id']==x,'reported_value'].iloc[0]}", key="snapshot_review_candidate")
                 candidate = pending[pending["id"] == selected_id].iloc[0]
-                candidate_score = metric_confidence_score(candidate)
                 st.write(f"**{candidate['metric']}** · **{candidate['reported_value']}**")
-                st.metric("Confidence score", f"{candidate_score}/100", confidence_label(candidate_score))
+                st.caption(f"Review status: {candidate.get('review_status') or 'Pending review'} · Confidence is already shown in the financial metrics table.")
                 if candidate["source_type"] == "User URL":
                     st.warning("External URL: publisher credibility, article accuracy and reported figures have not been independently verified. Check the original source before accepting this value.")
                     if candidate.get("source_url"): st.markdown(f"[Open original URL]({candidate['source_url']})")
@@ -1191,44 +1190,78 @@ elif page == "Company Snapshot":
 
             st.divider()
             st.subheader(f"{selected_snapshot_company} · Company financial assessment")
+            st.caption("Rule-based company performance assessment using reviewed or validated financial observations only. External URL claims are excluded until explicitly reviewed. This is not an investment recommendation.")
             if snapshot_period != "All periods":
-                st.info("Select All periods to assess trends. A single period cannot establish direction of travel.")
+                st.info("Select All periods to assess trends. A single reporting period cannot establish whether performance is improving or deteriorating.")
             elif reviewed.empty:
-                st.warning("Insufficient reviewed data. Review financial candidates before a company assessment can be generated.")
+                st.warning("Not enough reviewed financial data to assess company performance yet. Review and validate source values above; unreviewed URL claims are not included.")
             else:
                 by_metric = {}
                 for metric_name, group in reviewed.groupby("metric"):
-                    usable = group.dropna(subset=["normalized_value"]).copy().sort_values("created_at").drop_duplicates(subset=["reporting_period"], keep="last")
+                    usable = group.dropna(subset=["normalized_value"]).copy()
+                    usable["normalized_value"] = pd.to_numeric(usable["normalized_value"], errors="coerce")
+                    usable = usable.dropna(subset=["normalized_value"])
+                    usable = usable.sort_values("created_at").drop_duplicates(subset=["reporting_period"], keep="last")
                     by_metric[metric_name] = usable.sort_values("reporting_period")
+
                 def _trend_points(metric_names, positive=True):
                     groups = [by_metric[m] for m in metric_names if m in by_metric and not by_metric[m].empty]
                     scores = []
                     for group in groups:
-                        vals = pd.to_numeric(group["normalized_value"], errors="coerce").dropna().tolist()
-                        if len(vals) < 2 or vals[-2] == 0: continue
+                        vals = group["normalized_value"].tolist()
+                        if len(vals) < 2 or vals[-2] == 0:
+                            continue
                         change = (vals[-1] - vals[-2]) / abs(vals[-2])
-                        scores.append(100 if (change > 0.05 if positive else change < -0.05) else 0 if abs(change) > 0.05 else 50)
-                    return sum(scores)/len(scores) if scores else None
+                        if abs(change) <= 0.05:
+                            scores.append(50)
+                        elif (change > 0 if positive else change < 0):
+                            scores.append(100)
+                        else:
+                            scores.append(0)
+                    return sum(scores) / len(scores) if scores else None
+
                 signals = [
-                    (_trend_points(["Revenue"]),20),
-                    (_trend_points(["EBITDA","Profit after tax (PAT)","EBITDA margin","PAT margin","Gross margin"]),25),
-                    (_trend_points(["Operating cash flow"]),20),
-                    (_trend_points(["Net debt"], positive=False),15),
-                    (_trend_points(["EPS"]),10),
-                    (_trend_points(["R&D expenditure"]),10),
+                    ("Revenue growth", _trend_points(["Revenue"]), 20),
+                    ("Profitability & margins", _trend_points(["EBITDA", "Profit after tax (PAT)", "EBITDA margin", "PAT margin", "Gross margin"]), 25),
+                    ("Operating cash flow", _trend_points(["Operating cash flow"]), 20),
+                    ("Net debt trend", _trend_points(["Net debt"], positive=False), 15),
+                    ("EPS trend", _trend_points(["EPS"]), 10),
+                    ("R&D / investment trend", _trend_points(["R&D expenditure"]), 10),
                 ]
-                available_weight = sum(weight for score,weight in signals if score is not None)
+                available_weight = sum(weight for _, value, weight in signals if value is not None)
                 if available_weight < 40:
-                    st.warning("Insufficient reviewed trend coverage across assessment dimensions. No company rating is assigned.")
+                    st.warning(f"Insufficient reviewed trend coverage to assign a company performance category ({available_weight}% of weighted dimensions available; at least 40% required).")
                 else:
-                    score = sum(value*weight for value,weight in signals if value is not None)/available_weight
-                    if score >= 80: label,reason = "Strong financial performance","Reviewed indicators show broad improvement."
-                    elif score >= 65: label,reason = "Good performance with some watchpoints","Most reviewed indicators are positive, with selected areas to monitor."
-                    elif score >= 40: label,reason = "Average / Mixed performance","Reviewed indicators show a mixed direction."
-                    else: label,reason = "Weak financial performance","Multiple reviewed indicators point to deterioration."
-                    st.metric("Company assessment", label, f"Rule score {score:.0f}/100")
-                    st.write(reason)
-                    st.caption(f"{available_weight}% assessment weight supported by reviewed trend data. Directional indicator only; not investment advice.")
+                    performance_score = sum(value * weight for _, value, weight in signals if value is not None) / available_weight
+                    if performance_score >= 80:
+                        label = "Strong financial performance"
+                        explanation = "The reviewed indicators show broadly positive financial momentum, profitability and/or cash generation."
+                    elif performance_score >= 65:
+                        label = "Good performance with some watchpoints"
+                        explanation = "The company shows reasonable performance overall, with selected indicators that merit monitoring."
+                    elif performance_score >= 40:
+                        label = "Average / Mixed performance"
+                        explanation = "The reviewed indicators show a mix of positive, stable and weakening trends."
+                    else:
+                        label = "Weak financial performance"
+                        explanation = "Multiple reviewed indicators point to sustained financial or operating deterioration."
+                    st.metric("Company performance score", f"{performance_score:.0f}/100", label)
+                    st.write(f"**Assessment: {label}**")
+                    st.write(explanation)
+                    st.caption(f"Assessment coverage: {available_weight}% of weighted dimensions. Missing dimensions are excluded and available weights are proportionally rescaled.")
+                    assessment_table = pd.DataFrame([
+                        {"Dimension": name, "Weight": f"{weight}%", "Available score": f"{value:.0f}/100" if value is not None else "Not enough trend data"}
+                        for name, value, weight in signals
+                    ])
+                    st.dataframe(assessment_table, use_container_width=True, hide_index=True)
+                    with st.expander("How the four performance categories are interpreted"):
+                        st.markdown(
+                            "**Strong financial performance (80–100)** — positive revenue, EBITDA and PAT growth; stable or improving margins; positive cash generation; manageable or declining debt; no major negative trend.\n\n"
+                            "**Good performance with some watchpoints (65–79)** — revenue stable or growing; most profitability indicators healthy; one or two areas such as margins, cash flow or debt need attention.\n\n"
+                            "**Average / Mixed performance (40–64)** — weak or inconsistent growth, stagnant profitability or margin pressure, inconsistent cash generation, or debt / working-capital concerns.\n\n"
+                            "**Weak financial performance (below 40)** — declining revenue and/or profitability, materially deteriorating margins, persistently negative operating cash flow, rising net debt or multiple sustained weaknesses."
+                        )
+                    st.warning("This is an experimental rule-based trend proxy. It compares the latest two reviewed observations per metric; periods may not be consecutive or directly comparable. R&D growth is treated as a neutral directional signal, not automatically as good or bad. Review source values and context before relying on the score.")
 
 elif page == "Upload Documents":
     st.header("Build a document collection")
