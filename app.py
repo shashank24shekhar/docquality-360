@@ -737,12 +737,26 @@ if page == "Overview":
     st.header("Company intelligence quality pipeline")
     st.caption("See how source documents become structured, normalized and decision-ready company information.")
 
-    action_col, _ = st.columns([1, 3])
-    with action_col:
-        if st.button("✨ Enrich uploaded reports", type="primary", use_container_width=True):
+    st.subheader("Get started")
+    st.caption("A simple workflow for first-time users: upload source reports, enrich them, then review validation when that capability is released.")
+    start_cols = st.columns(3)
+    with start_cols[0]:
+        st.markdown("**1 · Upload reports**")
+        st.caption("Add company PDFs to your collection.")
+        if st.button("📄 Upload documents", type="primary", use_container_width=True):
+            st.session_state["workspace_navigation_target"] = "Upload Documents"
+            st.rerun()
+    with start_cols[1]:
+        st.markdown("**2 · Enrich information**")
+        st.caption("Capture financial metric candidates from PDFs and matching URLs.")
+        if st.button("✨ Enrich reports", use_container_width=True):
             st.session_state["workspace_navigation_target"] = "Enrichment Centre"
             st.rerun()
-    st.caption("Go to the Enrichment Centre to extract financial metric candidates from your uploaded company reports.")
+    with start_cols[2]:
+        st.markdown("**3 · Validate quality**")
+        st.caption("Review consistency and provenance checks. This module is planned.")
+        st.button("🔒 Validate · WIP", disabled=True, use_container_width=True)
+        st.caption("Read-only preview · coming soon")
 
     # Dashboard styling
     st.markdown("""
@@ -1142,14 +1156,27 @@ elif page == "Enrichment Centre":
                         aliases=COMPANY_ALIASES.get(company,[company])
                         company_match=any(re.search(r"(?<![a-z0-9])"+re.escape(_norm_text(alias))+r"(?![a-z0-9])",normalized_article) for alias in aliases if _norm_text(alias))
                         financial_hits=[term for term in FINANCIAL_URL_HINTS if term in normalized_article]
+                        detected_company = company if company_match else detect_company_from_content(final_url, article_text)
+                        period = normalize_reporting_period(article_text, None, final_url) or "Not detected"
+                        st.markdown("**URL source assessment**")
+                        st.write(f"**Company match:** {'Yes' if company_match else 'No'}")
+                        st.write(f"**Company identified in source:** {detected_company or 'Not identified'}")
+                        st.write(f"**Reporting period:** {period}")
                         if not company_match:
                             st.error(f"Rejected: the retrieved page does not contain a recognizable {company} reference. No metric extraction was run.")
+                            st.metric("Enrichment value added", "0/100")
                         elif len(article_text.strip())<350 or len(financial_hits)<2:
                             st.error("Rejected: the page does not contain enough relevant financial or company-analysis content. No metric extraction was run.")
+                            st.metric("Enrichment value added", "0/100")
                         else:
-                            period=normalize_reporting_period(article_text,None,final_url) or "Not detected"
                             run_id,candidates=save_enrichment(company,"User URL",final_url,article_text,period,source_url=final_url)
-                            st.success(f"Accepted {source_kind}: {len(candidates)} metric candidates captured for {company} · {period}.")
+                            distinct_metrics = len({item["metric"] for item in candidates})
+                            value_score = min(100, 20 + (20 if period != "Not detected" else 0) + min(distinct_metrics, 6) * 10)
+                            st.success(f"Accepted {source_kind}: {len(candidates)} metric candidates captured.")
+                            score_col, count_col = st.columns(2)
+                            score_col.metric("Enrichment value added · heuristic", f"{value_score}/100")
+                            count_col.metric("Distinct metrics captured", distinct_metrics)
+                            st.caption("Heuristic source-value indicator: 20 points for company match, 20 for a detected reporting period and up to 60 for distinct metric candidates. It measures captured coverage, not correctness or investment value.")
                             if not candidates:
                                 st.warning("The source passed the company/content gate, but no supported metric/value pairs were found.")
                     except Exception as exc:
