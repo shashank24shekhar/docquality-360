@@ -1225,9 +1225,14 @@ if page == "Overview":
     cumulative_readiness = round(cumulative_points)
     readiness_ceiling = round(cumulative_possible)
 
-    score_cols = st.columns(5)
+    st.metric(
+        "Cumulative pipeline readiness",
+        f"{cumulative_readiness}/100",
+        help=f"{readiness_ceiling}/100 points are currently measurable. Validation is not yet implemented."
+    )
+    st.caption("This is the sum of weighted points earned at each completed stage. The four cards below are individual stage diagnostics, not additional cumulative scores.")
+    score_cols = st.columns(4)
     score_cards = [
-        ("Cumulative readiness", f"{cumulative_readiness}/100", "Earned points carried forward across completed stages", f"{readiness_ceiling}/100 points currently measurable; validation is not yet implemented"),
         ("Upload score", f"{upload_score:.0f}/100" if upload_score is not None else "—", "Stage diagnostic", "Document readability & completeness"),
         ("Extraction score", f"{extraction_proxy:.0f}/100" if extraction_proxy is not None else "—", "Stage diagnostic", "Prototype proxy, not verified extraction accuracy"),
         ("Enrichment score", f"{enrichment_score}/100" if enrichment_score is not None else "N/A", enrichment_hint, enrichment_foot),
@@ -1244,8 +1249,17 @@ if page == "Overview":
         available_stages = [row for row in cumulative_rows if stage_values[row["Stage"]] is not None]
         if available_stages:
             stage_chart = pd.DataFrame(available_stages)
+            stage_chart["Checkpoint"] = stage_chart["Stage"].map({
+                "Upload": "After upload",
+                "Extraction": "After extraction",
+                "Enrichment": "After enrichment",
+                "Validation": "After validation",
+            })
+            # Use the same whole-number rounding as the headline KPI so the
+            # final chart label and displayed cumulative score always agree.
+            stage_chart["Cumulative points earned"] = stage_chart["Cumulative points earned"].round().astype(int)
             fig = px.line(
-                stage_chart, x="Stage", y="Cumulative points earned",
+                stage_chart, x="Checkpoint", y="Cumulative points earned",
                 markers=True, range_y=[0,100], text="Cumulative points earned",
             )
             fig.update_traces(line=dict(width=4), marker=dict(size=12), textposition="top center")
