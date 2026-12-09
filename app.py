@@ -85,13 +85,17 @@ def normalize_reporting_period(text, detected_period=None):
     """Indian FY: Apr-Jun Q1, Jul-Sep Q2, Oct-Dec Q3, Jan-Mar Q4."""
     source = " ".join(x for x in [detected_period or "", (text or "")[:20000]] if x)
     low = source.lower()
-    explicit = re.search(r"\b(?:fy\s*)?(20\d{2})\s*[-/]?\s*(?:q\s*([1-4])|q([1-4]))\b", low)
-    if explicit:
-        year = int(explicit.group(1))
-        q = int(explicit.group(2) or explicit.group(3))
-        fy = year + 1 if year <= 2098 else year
-        # FY27 or FY2027 are canonical display labels.
-        fy_label = str(fy)[-2:] if fy < 2100 else str(fy)
+    explicit = re.search(r"\bfy\s*(\d{2,4})\s*[-/]?\s*q\s*([1-4])\b", low)
+    if not explicit:
+        explicit = re.search(r"\bq\s*([1-4])\s*[-/]?\s*fy\s*(\d{2,4})\b", low)
+        if explicit:
+            q, year = int(explicit.group(1)), int(explicit.group(2))
+        else:
+            q = year = None
+    else:
+        year, q = int(explicit.group(1)), int(explicit.group(2))
+    if year is not None:
+        fy_label = str(year)[-2:] if year >= 100 else f"{year:02d}"
         return f"FY{fy_label} Q{q}"
 
     # Prefer explicit quarter-ended dates; then month/year references.
@@ -681,17 +685,18 @@ elif page == "Upload Documents":
         st.subheader("Upload a document batch")
         collection = st.selectbox(
             "Select the company for this batch",
-            TRACKED_COMPANIES,
+            ["Auto-detect from PDF"] + TRACKED_COMPANIES,
             key="tracked_company",
         )
         batch_name = st.text_input("Batch name", placeholder="e.g. Mixed quality test batch", key="company_batch")
         uploads = st.file_uploader(
             "Drop or select multiple PDF documents",
             type=["pdf"], accept_multiple_files=True, key="company_upload",
-            help="Upload PDFs belonging to the selected company. You can include good, poor, scanned, incomplete or non-financial documents to test quality checks.",
+            help="Auto-detect checks company names in the filename and PDF text. For best results, upload text-searchable PDFs; scanned PDFs may need OCR.",
         )
         if st.button("Process document batch", type="primary", key="process_company_batch", disabled=not uploads):
-            bid, outcomes = make_batch(uploads, collection, batch_name or "Untitled batch")
+            assigned_collection = "Auto-detect" if collection == "Auto-detect from PDF" else collection
+            bid, outcomes = make_batch(uploads, assigned_collection, batch_name or "Untitled batch")
             st.success(f"Batch {bid} processed.")
             for filename, result in outcomes:
                 if result["outcome"] == "Good":
@@ -908,6 +913,29 @@ else:  # Document Explorer
             {"Dimension":"Traceability","Score":row["traceability_score"]},
         ])
         st.plotly_chart(px.bar(dims, x="Dimension", y="Score", range_y=[0,100]), use_container_width=True)
+        st.subheader("Company assignment")
+        st.caption("Correct the detected company if needed. This changes the repository assignment; it does not alter the source PDF.")
+        current_companies = sorted(set(TRACKED_COMPANIES + df["company"].dropna().astype(str).tolist()))
+        if row["company"] not in current_companies:
+            current_companies.append(row["company"])
+        new_company = st.selectbox(
+            "Assign this document to",
+            current_companies,
+            index=current_companies.index(row["company"]) if row["company"] in current_companies else 0,
+            key=f"assign_company_{doc_id}",
+        )
+        if st.button("Save company assignment", key=f"save_company_{doc_id}"):
+            with db() as conn:
+                conn.execute("UPDATE documents SET company=? WHERE id=?", (new_company, int(doc_id)))
+            st.success(f"Document assigned to {new_company}. Refreshing the view…")
+            st.rerun()
+
+        st.subheader("Reporting period")
+        st.write(f"**Normalized period:** {row['period']}")
+        original_period_value = row.get("original_period")
+        if original_period_value:
+            st.caption(f"Original detected text: {original_period_value}")
+
         st.write("Company:", row["company"])
         st.write("Document type:", row["doc_type"])
         st.write("Reporting period:", row["period"])
