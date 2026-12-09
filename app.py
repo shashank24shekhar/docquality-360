@@ -108,8 +108,8 @@ def normalize_reporting_period(text, detected_period=None, filename=None):
     # FY27-Q2-Earnings-Call-Transcript.pdf are authoritative period hints.
     filename_text = Path(filename).stem.lower() if filename else ""
     filename_patterns = [
-        r"(?<![a-z0-9])fy\s*(\d{2,4})\s*[-_/ ]+\s*q\s*([1-4])(?!\d)",
-        r"(?<![a-z0-9])q\s*([1-4])\s*[-_/ ]+\s*fy\s*(\d{2,4})(?!\d)",
+        r"(?<![a-z0-9])fy\s*(\d{2,4})\s*[-_/ ]*\s*q\s*([1-4])(?!\d)",
+        r"(?<![a-z0-9])q\s*([1-4])\s*[-_/ ]*\s*fy\s*(\d{2,4})(?!\d)",
     ]
     for idx, pattern in enumerate(filename_patterns):
         match = re.search(pattern, filename_text)
