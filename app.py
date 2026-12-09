@@ -81,9 +81,9 @@ def detect_company_from_content(filename, text):
     return hits[0][1], f"Matched company aliases ({hits[0][0]} signals)"
 
 
-def normalize_reporting_period(text, detected_period=None):
-    """Return only FY YYYY, FYNN QN, or None using the Indian April-March FY."""
-    source = " ".join(x for x in [detected_period or "", (text or "")[:30000]] if x)
+def normalize_reporting_period(text, detected_period=None, filename=None):
+    """Return only FY YYYY, FYNN QN, or None using filename first, then PDF content."""
+    source = " ".join(x for x in [filename or "", detected_period or "", (text or "")[:30000]] if x)
     low = source.lower()
 
     # Explicit quarter formats: FY27 Q1, FY 2027-Q2, Q3 FY27.
@@ -455,7 +455,7 @@ def process_file(upload, company, batch_id, ticker=""):
 
     result = score_document(text, pages)
     original_period = result["period"]
-    normalized_period = normalize_reporting_period(text, original_period) or "Not detected"
+    normalized_period = normalize_reporting_period(text, original_period, upload.name) or "Not detected"
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(upload.name).name)
     stored = UPLOAD_DIR / f"{digest[:12]}_{safe}"
     stored.write_bytes(data)
