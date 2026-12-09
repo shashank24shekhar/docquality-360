@@ -1581,8 +1581,69 @@ elif page == "Company Snapshot":
                 st.success("No pending candidates for this selection.")
 
             st.divider()
-            st.subheader(f"{selected_snapshot_company} · Updated Financial Health Score")
-            st.caption("Uses reviewed or validated enrichment metrics, with QoQ and YoY comparisons wherever available. This updates and broadens the initial assessment; it does not replace the source data.")
+            st.subheader(f"{selected_snapshot_company} · Current Financial Profile Score")
+            st.caption("Assesses the latest reviewed financial-condition metrics. It can be calculated from one reporting period; historical comparisons are not required. Pending candidates are not included.")
+            profile_history = snapshot_all[snapshot_all["review_status"].fillna("Pending review").isin(["Reviewed", "Validated"])].copy()
+            profile_history["_period_key"] = profile_history["reporting_period"].apply(_snapshot_period_key)
+            profile_history["normalized_value"] = pd.to_numeric(profile_history["normalized_value"], errors="coerce")
+            profile_history = profile_history.dropna(subset=["_period_key", "normalized_value"])
+            profile_target = _snapshot_period_key(snapshot_period) if snapshot_period != "All periods" else (max(profile_history["_period_key"].tolist()) if not profile_history.empty else None)
+            if profile_target is not None:
+                profile_current = profile_history[profile_history["_period_key"] == profile_target].copy()
+            else:
+                profile_current = pd.DataFrame()
+            profile_current["_canonical_metric"] = profile_current["metric"].apply(canonical_financial_metric) if not profile_current.empty else pd.Series(dtype=str)
+            profile_rules = {
+                "EBITDA margin": ("Profitability & margins", 30),
+                "PAT margin": ("Profitability & margins", 30),
+                "Gross margin": ("Profitability & margins", 15),
+                "Operating cash flow": ("Cash generation", 15),
+                "Net debt": ("Balance sheet", 10),
+            }
+            profile_scores = {}
+            profile_evidence = []
+            for metric_name, (dimension, weight) in profile_rules.items():
+                metric_rows = profile_current[profile_current["_canonical_metric"] == metric_name]
+                if metric_rows.empty:
+                    continue
+                current_value = float(metric_rows.sort_values(["created_at", "id"]).iloc[-1]["normalized_value"])
+                if metric_name == "EBITDA margin":
+                    metric_score = 100 if current_value >= 20 else 70 if current_value >= 12 else 40 if current_value >= 6 else 15
+                    unit_label = "%"
+                elif metric_name == "PAT margin":
+                    metric_score = 100 if current_value >= 10 else 70 if current_value >= 5 else 40 if current_value >= 0 else 0
+                    unit_label = "%"
+                elif metric_name == "Gross margin":
+                    metric_score = 100 if current_value >= 40 else 70 if current_value >= 25 else 40 if current_value >= 10 else 15
+                    unit_label = "%"
+                elif metric_name == "Operating cash flow":
+                    metric_score = 100 if current_value > 0 else 0
+                    unit_label = str(metric_rows.iloc[-1].get("normalized_unit") or "")
+                else:
+                    metric_score = 70 if current_value <= 0 else 40
+                    unit_label = str(metric_rows.iloc[-1].get("normalized_unit") or "")
+                profile_scores.setdefault(dimension, []).append(metric_score)
+                profile_evidence.append({"Metric": metric_name, "Current value": f"{current_value:g} {unit_label}".strip(), "Profile score": f"{metric_score}/100"})
+            profile_weight = sum({"Profitability & margins": 60, "Cash generation": 15, "Balance sheet": 10}.get(name, 0) for name in profile_scores)
+            if profile_evidence and profile_weight >= 15:
+                profile_dimension_values = {name: sum(vals) / len(vals) for name, vals in profile_scores.items()}
+                profile_score = sum(profile_dimension_values[name] * {"Profitability & margins": 60, "Cash generation": 15, "Balance sheet": 10}[name] for name in profile_dimension_values) / profile_weight
+                st.metric("Current Financial Profile Score", f"{profile_score:.0f}/100")
+                st.caption(f"Based on {len(profile_evidence)} reviewed current-period metric(s) for FY{profile_target[0] % 100:02d} Q{profile_target[1]}. Coverage: {profile_weight}/85 available profile weight. This is a current-condition indicator, not a growth/trend score.")
+                st.dataframe(pd.DataFrame(profile_evidence), use_container_width=True, hide_index=True)
+            else:
+                pending_profile = snapshot_all[
+                    snapshot_all["review_status"].fillna("Pending review").isin(["Pending review", "Pending"])
+                    & snapshot_all["metric"].apply(canonical_financial_metric).isin(list(profile_rules.keys()))
+                ] if not snapshot_all.empty else pd.DataFrame()
+                if not pending_profile.empty:
+                    st.info(f"{len(pending_profile)} potentially useful current-profile candidate(s) are awaiting review. Review them to make a current financial profile score available.")
+                else:
+                    st.info("A current financial profile score needs at least one reviewed margin, operating cash-flow or net-debt observation with a recognised reporting period. Revenue or PAT amounts alone are not enough to judge financial condition.")
+
+            st.divider()
+            st.subheader(f"{selected_snapshot_company} · Financial Trend Score")
+            st.caption("Uses reviewed or validated enrichment metrics and requires comparable historical periods. This is separate from the Current Financial Profile Score above, which can be calculated from one period.")
 
             reviewed_history = snapshot_all[snapshot_all["review_status"].fillna("Pending review").isin(["Reviewed", "Validated"])].copy()
             target_period = snapshot_period
@@ -1592,7 +1653,7 @@ elif page == "Company Snapshot":
             target_key = _snapshot_period_key(target_period) if target_period else None
 
             if reviewed_history.empty or target_key is None:
-                st.info("No reviewed enrichment metrics are available yet. The Initial Financial Health Score above remains available; run Enrichment Centre and review additional metrics to refine it.")
+                st.info("No reviewed enrichment metrics with a recognised reporting period are available for trend analysis yet. The Current Financial Profile Score above may still be available from a single period.")
             else:
                 reviewed_history["_period_key"] = reviewed_history["reporting_period"].apply(_snapshot_period_key)
                 reviewed_history["normalized_value"] = pd.to_numeric(reviewed_history["normalized_value"], errors="coerce")
