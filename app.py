@@ -302,6 +302,18 @@ def init_db():
             )
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_enrichment_company ON enrichment_metrics(company)")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS custom_metric_catalog (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                category TEXT,
+                unit TEXT,
+                aliases TEXT,
+                description TEXT,
+                active INTEGER DEFAULT 1,
+                created_at TEXT
+            )
+        """)
         # Backfill normalized Indian fiscal quarters for records already in the local DB.
         for row in conn.execute("SELECT id, period, original_period FROM documents").fetchall():
             raw_period = row["original_period"] or row["period"] or ""
@@ -548,6 +560,22 @@ METRIC_RULES = {
     "Capital expenditure": [r"(?:capital expenditure|\bcapex\b)"],
     "R&D expenditure": [r"(?:research and development expenditure|R&D expenditure)"],
 }
+
+def load_custom_metric_rules():
+    try:
+        with db() as conn:
+            rows = conn.execute("SELECT name, aliases FROM custom_metric_catalog WHERE active=1 ORDER BY name").fetchall()
+        rules = {}
+        for row in rows:
+            aliases = [x.strip() for x in (row["aliases"] or "").split(",") if x.strip()]
+            if aliases:
+                rules[row["name"]] = [r"(?:" + "|".join(re.escape(x) for x in aliases) + r")"]
+        return rules
+    except Exception:
+        return {}
+
+def all_metric_rules():
+    return {**METRIC_RULES, **load_custom_metric_rules()}
 FINANCIAL_URL_HINTS = (
     "revenue", "ebitda", "profit", "pat", "eps", "financial results",
     "quarter ended", "annual report", "target price", "price target",
@@ -582,7 +610,7 @@ def _number_and_unit(text, start, end):
 
 def extract_financial_candidates(text, company, period, source_type, source_name, source_url=None, source_document_id=None):
     rows = []
-    for metric, patterns in METRIC_RULES.items():
+    for metric, patterns in all_metric_rules().items():
         for pattern in patterns:
             for match in re.finditer(pattern, text or "", re.I):
                 # Prefer the first nearby numeric value; only keep evidence when a value is found.
@@ -723,7 +751,7 @@ def make_batch(files, company, batch_name, ticker="", progress_callback=None):
 st.sidebar.title("📊 DocQuality 360")
 st.sidebar.caption("Document Quality & Intelligence Observability")
 workspace_pages = [
-    "Overview", "Upload Documents", "Extraction Analytics", "Metadata & Enrichment",
+    "Overview", "Company Snapshot", "Upload Documents", "Extraction Analytics", "Metadata & Enrichment",
     "Enrichment Centre", "Validation & Exceptions", "Company Comparison", "Document Explorer",
 ]
 # Keep the selected workspace page in session state across every widget rerun.
@@ -747,11 +775,11 @@ if page == "Overview":
 
     st.subheader("Get started")
     st.caption("A simple workflow for first-time users: upload source reports, enrich them, then review validation when that capability is released.")
-    start_cols = st.columns(3)
+    start_cols = st.columns(4)
     with start_cols[0]:
         st.markdown("**1 · Upload reports**")
         st.caption("Add company PDFs to your collection.")
-        if st.button("📄 Upload documents", type="primary", use_container_width=True):
+        if st.button("📄 Upload documents", use_container_width=True):
             st.session_state["workspace_navigation_target"] = "Upload Documents"
             st.rerun()
     with start_cols[1]:
@@ -761,7 +789,13 @@ if page == "Overview":
             st.session_state["workspace_navigation_target"] = "Enrichment Centre"
             st.rerun()
     with start_cols[2]:
-        st.markdown("**3 · Validate quality**")
+        st.markdown("**3 · Company snapshot**")
+        st.caption("Review financial metrics, trends and the rule-based company assessment.")
+        if st.button("📈 Company snapshot", use_container_width=True):
+            st.session_state["workspace_navigation_target"] = "Company Snapshot"
+            st.rerun()
+    with start_cols[3]:
+        st.markdown("**4 · Validate quality**")
         st.caption("Review consistency and provenance checks. This module is planned.")
         st.button("🔒 Validate · WIP", disabled=True, use_container_width=True)
         st.caption("Read-only preview · coming soon")
@@ -943,6 +977,99 @@ if page == "Overview":
 
         These are target capabilities. The current POC only provides baseline PDF text extraction and heuristic document scoring.
         """)
+
+
+elif page == "Company Snapshot":
+    st.header("Company Snapshot")
+    st.caption("A consolidated view of reported financial metric candidates, with a cautious rule-based assessment.")
+    companies = sorted([c for c in df["company"].dropna().unique().tolist() if c not in ("Auto-detect", "Needs company assignment")]) if not df.empty else []
+    with db() as conn:
+        enriched_companies = pd.read_sql_query("SELECT DISTINCT company FROM enrichment_metrics ORDER BY company", conn)
+    companies = sorted(set(companies + enriched_companies["company"].dropna().tolist()))
+    if not companies:
+        st.info("No company data is available yet. Upload documents and run enrichment first.")
+    else:
+        selected_snapshot_company = st.selectbox("Company", companies, key="snapshot_company")
+        with db() as conn:
+            snapshot_all = pd.read_sql_query(
+                "SELECT * FROM enrichment_metrics WHERE company=? ORDER BY created_at DESC, id DESC",
+                conn, params=(selected_snapshot_company,)
+            )
+        period_options = ["All periods"] + sorted([p for p in snapshot_all["reporting_period"].dropna().unique().tolist() if p and p != "Not detected"], reverse=True)
+        snapshot_period = st.selectbox("Reporting period (optional)", period_options, key="snapshot_period")
+        snapshot = snapshot_all if snapshot_period == "All periods" else snapshot_all[snapshot_all["reporting_period"] == snapshot_period]
+        if snapshot.empty:
+            st.info("No enriched financial metrics are available for this selection. Run Enrichment Centre for this company and period.")
+        else:
+            st.subheader("Financial and operating metrics")
+            latest = snapshot.drop_duplicates(subset=["metric"], keep="first").copy()
+            display_cols = ["metric","reported_value","normalized_value","normalized_unit","reporting_period","classification","source_name","confidence"]
+            st.dataframe(latest[display_cols], use_container_width=True, hide_index=True)
+            st.caption("Values are extracted candidates. They remain unclassified and require review before investment or business decisions.")
+            with st.expander("Historical metric observations"):
+                st.dataframe(snapshot[display_cols], use_container_width=True, hide_index=True)
+
+            st.divider()
+            st.subheader("Company financial assessment")
+            st.caption("Initial rule-based assessment using the agreed weights: revenue growth 20%, profitability and margins 25%, cash flow 20%, debt 15%, EPS 10%, R&D / investment 10%. It is not an investment recommendation.")
+            if snapshot_period != "All periods":
+                st.info("A single-period view cannot establish growth trends. Select All periods to enable trend-based assessment.")
+            else:
+                by_metric = {name: group.sort_values("created_at").dropna(subset=["normalized_value"]) for name, group in snapshot_all.groupby("metric")}
+                signals = []
+                def _trend_points(metric_names, positive=True):
+                    groups = [by_metric[m] for m in metric_names if m in by_metric and not by_metric[m].empty]
+                    if not groups:
+                        return None
+                    scores = []
+                    for group in groups:
+                        vals = pd.to_numeric(group["normalized_value"], errors="coerce").dropna().tolist()
+                        if not vals:
+                            continue
+                        if len(vals) >= 2 and vals[-2] != 0:
+                            change = (vals[-1] - vals[-2]) / abs(vals[-2])
+                            scores.append(100 if (change > 0 if positive else change < 0) else 0 if abs(change) > 0.05 else 50)
+                        else:
+                            scores.append(50)
+                    return sum(scores)/len(scores) if scores else None
+                revenue_score = _trend_points(["Revenue"])
+                profitability_score = _trend_points(["EBITDA","Profit after tax (PAT)","EBITDA margin","PAT margin","Gross margin"])
+                cash_score = _trend_points(["Operating cash flow"])
+                debt_score = _trend_points(["Net debt"], positive=False)
+                eps_score = _trend_points(["EPS"])
+                rd_score = _trend_points(["R&D expenditure"])
+                weighted = [(revenue_score,20),(profitability_score,25),(cash_score,20),(debt_score,15),(eps_score,10),(rd_score,10)]
+                available_weight = sum(weight for score,weight in weighted if score is not None)
+                if available_weight < 40:
+                    st.warning("Insufficient data: fewer than 40% of weighted assessment dimensions have usable metric observations. No company rating is assigned.")
+                else:
+                    total_score = sum(score*weight for score,weight in weighted if score is not None) / available_weight
+                    if total_score >= 80:
+                        assessment = "Strong financial performance"
+                        explanation = "The available indicators show broad improvement across growth, profitability and financial resilience."
+                    elif total_score >= 65:
+                        assessment = "Good performance with some watchpoints"
+                        explanation = "Most available indicators are positive, but selected areas warrant monitoring."
+                    elif total_score >= 40:
+                        assessment = "Average / Mixed performance"
+                        explanation = "The available indicators are mixed, with no consistent positive or negative direction."
+                    else:
+                        assessment = "Weak financial performance"
+                        explanation = "Multiple available indicators point to deterioration or financial pressure."
+                    st.metric("Assessment", assessment, f"Rule score {total_score:.0f}/100")
+                    st.write(explanation)
+                    st.caption(f"Assessment coverage: {available_weight}% of weighted dimensions. Missing dimensions are excluded and weights are proportionally rescaled.")
+                    detail = pd.DataFrame([
+                        {"Dimension":"Revenue growth","Weight":"20%","Available score":revenue_score},
+                        {"Dimension":"Profitability & margins","Weight":"25%","Available score":profitability_score},
+                        {"Dimension":"Operating cash flow","Weight":"20%","Available score":cash_score},
+                        {"Dimension":"Net debt trend","Weight":"15%","Available score":debt_score},
+                        {"Dimension":"EPS trend","Weight":"10%","Available score":eps_score},
+                        {"Dimension":"R&D / investment trend","Weight":"10%","Available score":rd_score},
+                    ])
+                    st.dataframe(detail, use_container_width=True, hide_index=True)
+                    st.warning("This is an experimental trend proxy. It compares the two most recently stored numeric observations, which may not be consecutive or directly comparable reporting periods. Review source values before relying on it.")
+
 
 elif page == "Upload Documents":
     st.header("Build a document collection")
@@ -1134,6 +1261,41 @@ elif page == "Enrichment Centre":
         if st.button("← Back to Overview", key="enrichment_back_overview"):
             st.session_state["workspace_navigation_target"] = "Overview"
             st.rerun()
+    st.subheader("Metric catalogue")
+    st.caption("Add custom fields to the standard 11 metrics. New fields become available to the V1 text-pattern parser after you add aliases.")
+    with st.expander("＋ Add a custom financial / operating metric", expanded=False):
+        with st.form("custom_metric_form", clear_on_submit=True):
+            custom_name = st.text_input("Metric name", placeholder="e.g. Order book")
+            custom_category = st.selectbox("Category", ["Financial performance", "Balance sheet", "Business operations", "R&D / Pipeline", "Valuation", "Other"])
+            custom_unit = st.text_input("Canonical unit", placeholder="e.g. ₹ crore, %, units")
+            custom_aliases = st.text_input("Extraction terms / aliases (comma-separated)", placeholder="Order book, outstanding orders")
+            custom_description = st.text_input("Description (optional)")
+            add_metric = st.form_submit_button("Add metric")
+        if add_metric:
+            if not custom_name.strip() or not custom_aliases.strip():
+                st.error("Enter a metric name and at least one extraction term.")
+            else:
+                try:
+                    with db() as conn:
+                        conn.execute(
+                            "INSERT INTO custom_metric_catalog(name,category,unit,aliases,description,active,created_at) VALUES(?,?,?,?,?,1,?)",
+                            (custom_name.strip(), custom_category, custom_unit.strip(), custom_aliases.strip(), custom_description.strip(), datetime.now().isoformat(timespec="seconds")),
+                        )
+                    st.success(f"Added '{custom_name.strip()}'. It will be included in future enrichment runs.")
+                    st.rerun()
+                except sqlite3.IntegrityError:
+                    st.error("A metric with that name already exists.")
+    with db() as conn:
+        custom_catalog = pd.read_sql_query("SELECT id,name,category,unit,aliases,description,active FROM custom_metric_catalog ORDER BY name", conn)
+    if not custom_catalog.empty:
+        st.dataframe(custom_catalog, use_container_width=True, hide_index=True)
+        deactivate_id = st.selectbox("Deactivate a custom metric", custom_catalog[custom_catalog["active"] == 1]["id"].tolist(), format_func=lambda x: custom_catalog.loc[custom_catalog["id"] == x, "name"].iloc[0], key="deactivate_custom_metric") if (custom_catalog["active"] == 1).any() else None
+        if deactivate_id and st.button("Deactivate selected metric", key="deactivate_metric_button"):
+            with db() as conn:
+                conn.execute("UPDATE custom_metric_catalog SET active=0 WHERE id=?", (int(deactivate_id),))
+            st.success("Metric deactivated. Existing extracted records are retained.")
+            st.rerun()
+
     completed_notice = st.session_state.pop("enrichment_completion_notice", None)
     if completed_notice:
         st.success(completed_notice["message"])
