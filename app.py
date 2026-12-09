@@ -1149,49 +1149,45 @@ elif page == "Company Snapshot":
                     st.dataframe(friendly[["Metric","Reported value","Period","Source"]], use_container_width=True, hide_index=True)
 
             st.divider()
-            st.subheader("Source & extraction review")
-            st.caption("Check the extracted value against its evidence and original source. Accept only when the metric, number, unit and reporting period match the source.")
-            if pending.empty:
-                st.success("There are no pending metric candidates for this selection.")
-            else:
-                pending_ids = pending["id"].astype(int).tolist()
-                selected_id = st.selectbox("Candidate to review", pending_ids, format_func=lambda x: f"{pending.loc[pending['id']==x,'metric'].iloc[0]} · {pending.loc[pending['id']==x,'reported_value'].iloc[0]} · {pending.loc[pending['id']==x,'reporting_period'].iloc[0]}", key="snapshot_review_candidate")
+            st.subheader("Financial data review")
+            st.caption("Review available financial values and confidence. Missing units or periods are omitted; no source value is verified automatically.")
+            review_rows = snapshot.copy()
+            review_rows["Review status"] = review_rows["review_status"].fillna("Pending review")
+            review_rows["Confidence score"] = review_rows.apply(metric_confidence_score, axis=1).astype(int).astype(str) + "/100"
+            review_rows["Financial metric"] = review_rows["metric"]
+            review_rows["Available value"] = review_rows.apply(lambda r: (f"{r['normalized_value']:g} {r['normalized_unit']}" if pd.notna(r["normalized_value"]) and str(r["normalized_unit"] or "").lower() not in ("", "reported unit", "none", "nan") else str(r["reported_value"])), axis=1)
+            review_rows["Reporting period"] = review_rows["reporting_period"].apply(lambda v: "" if pd.isna(v) or str(v).strip().lower() in ("", "not detected") else str(v))
+            review_rows["Source"] = review_rows["source_name"]
+            review_rows["Source type"] = review_rows["source_type"].apply(lambda v: "External URL · unverified" if v == "User URL" else "Uploaded document")
+            st.dataframe(review_rows[["Financial metric","Available value","Reporting period","Source","Source type","Confidence score","Review status"]], use_container_width=True, hide_index=True)
+            st.caption("Confidence measures evidence completeness, not the probability that a value is correct. External URL content remains unverified until checked.")
+            pending_ids = pending["id"].astype(int).tolist()
+            if pending_ids:
+                selected_id = st.selectbox("Choose a candidate to review", pending_ids, format_func=lambda x: f"{pending.loc[pending['id']==x,'metric'].iloc[0]} · {pending.loc[pending['id']==x,'reported_value'].iloc[0]}", key="snapshot_review_candidate")
                 candidate = pending[pending["id"] == selected_id].iloc[0]
-                left, right = st.columns(2)
-                with left:
-                    st.markdown(f"**Source:** {candidate['source_name']}")
-                    st.markdown(f"**Extracted value:** {candidate['reported_value']} {candidate['normalized_unit'] or ''}")
-                    st.markdown(f"**Reporting period:** {candidate['reporting_period']}")
-                    st.markdown(f"**Candidate unit:** {candidate['normalized_unit'] or 'Not identified'}")
-                    candidate_confidence = metric_confidence_score(candidate)
-                    st.metric("Heuristic confidence", f"{candidate_confidence}/100", confidence_label(candidate_confidence))
-                with right:
-                    st.markdown("**Evidence snippet**")
-                    st.write(candidate["evidence"] or "No evidence snippet stored.")
-                    if candidate.get("source_url"):
-                        st.markdown(f"[Open source]({candidate['source_url']})")
+                candidate_score = metric_confidence_score(candidate)
+                st.write(f"**{candidate['metric']}** · **{candidate['reported_value']}**")
+                st.metric("Confidence score", f"{candidate_score}/100", confidence_label(candidate_score))
+                if candidate["source_type"] == "User URL":
+                    st.warning("External URL: publisher credibility, article accuracy and reported figures have not been independently verified. Check the original source before accepting this value.")
+                    if candidate.get("source_url"): st.markdown(f"[Open original URL]({candidate['source_url']})")
+                else:
+                    st.caption(f"Source document: {candidate['source_name']}")
                 c1,c2,c3 = st.columns(3)
                 with c1:
-                    if st.button("Accept as reviewed", key="accept_metric_candidate"):
-                        with db() as conn:
-                            conn.execute("UPDATE enrichment_metrics SET review_status='Reviewed', classification='User reviewed' WHERE id=?", (int(selected_id),))
+                    if st.button("Mark reviewed", key="accept_metric_candidate"):
+                        with db() as conn: conn.execute("UPDATE enrichment_metrics SET review_status='Reviewed', classification='User reviewed' WHERE id=?", (int(selected_id),))
                         st.rerun()
                 with c2:
                     if st.button("Validate", key="validate_metric_candidate"):
-                        with db() as conn:
-                            conn.execute("UPDATE enrichment_metrics SET review_status='Validated', classification='User validated' WHERE id=?", (int(selected_id),))
+                        with db() as conn: conn.execute("UPDATE enrichment_metrics SET review_status='Validated', classification='User validated' WHERE id=?", (int(selected_id),))
                         st.rerun()
                 with c3:
-                    if st.button("Reject candidate", key="reject_metric_candidate"):
-                        with db() as conn:
-                            conn.execute("UPDATE enrichment_metrics SET review_status='Rejected', classification='Rejected candidate' WHERE id=?", (int(selected_id),))
+                    if st.button("Reject", key="reject_metric_candidate"):
+                        with db() as conn: conn.execute("UPDATE enrichment_metrics SET review_status='Rejected', classification='Rejected candidate' WHERE id=?", (int(selected_id),))
                         st.rerun()
-
-            with st.expander(f"Extraction diagnostics · {len(pending)} pending · {len(rejected)} rejected"):
-                diagnostic = snapshot.copy()
-                diagnostic["Review status"] = diagnostic["review_status"].fillna("Pending review")
-                diagnostic["Confidence score"] = diagnostic.apply(metric_confidence_score, axis=1)
-                st.dataframe(diagnostic[["metric","reported_value","normalized_value","normalized_unit","reporting_period","Review status","Confidence score","source_name","confidence","evidence"]], use_container_width=True, hide_index=True)
+            else:
+                st.success("No pending candidates for this selection.")
 
             st.divider()
             st.subheader(f"{selected_snapshot_company} · Company financial assessment")
@@ -1585,7 +1581,7 @@ elif page == "Enrichment Centre":
         if is_general_collection:
             st.info("Select a specific company above to enrich an external URL. General collection mode is for uploading mixed-company PDFs and automatically assigning each document.")
         else:
-            st.caption("The URL is first checked for a matching company and relevant financial content. If either check fails, it is rejected before metric extraction or any LLM processing. V1 does not call an LLM.")
+            st.caption("The URL is screened for company identity and financial relevance, but is treated as an unverified lead—not an authoritative source. Extracted values remain pending review. V1 does not call an LLM.")
             article_url=st.text_input("Public article, announcement or research PDF URL",placeholder="https://...")
         if not is_general_collection and st.button("Validate URL and enrich", key="enrich_url"):
             if not article_url.strip():
@@ -1606,7 +1602,7 @@ elif page == "Enrichment Centre":
                     if not company_match:
                         st.error(f"Rejected: the retrieved page does not contain a recognizable {company} reference. No metric extraction was run.")
                         st.metric("Enrichment value added", "0/100")
-                    elif len(article_text.strip())<350 or len(financial_hits)<2:
+                    elif len(article_text.strip())<500 or len(financial_hits)<3:
                         st.error("Rejected: the page does not contain enough relevant financial or company-analysis content. No metric extraction was run.")
                         st.metric("Enrichment value added", "0/100")
                     else:
@@ -1617,7 +1613,8 @@ elif page == "Enrichment Centre":
                         score_col, count_col = st.columns(2)
                         score_col.metric("Enrichment value added · heuristic", f"{value_score}/100")
                         count_col.metric("Distinct metrics captured", distinct_metrics)
-                        st.caption("Heuristic source-value indicator: 20 points for company match, 20 for a detected reporting period and up to 60 for distinct metric candidates. It measures captured coverage, not correctness or investment value.")
+                        st.warning("This URL passed basic relevance checks only. Publisher credibility, article accuracy and reported figures have not been independently verified. Every extracted candidate remains Pending review until you approve it.")
+                        st.caption("The score measures potentially relevant information captured, not source reliability, factual accuracy or investment value.")
                         if not candidates:
                             st.warning("The source passed the company/content gate, but no supported metric/value pairs were found.")
                 except Exception as exc:
