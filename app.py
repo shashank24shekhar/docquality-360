@@ -1358,7 +1358,7 @@ elif page == "Company Snapshot":
         preliminary_score = None
         st.subheader("Initial Financial Health Score")
         st.caption("Calculated automatically from Revenue and PAT values captured during upload. Enrichment adds more reviewed metrics and can refine this same assessment.")
-        if not company_docs.empty:
+        if not company_docs.empty or not snapshot_all.empty:
             upload_rows = []
             for _, doc in company_docs.iterrows():
                 period_text = str(doc.get("period") or "Not detected")
@@ -1435,7 +1435,9 @@ elif page == "Company Snapshot":
                     preliminary_score = sum(row["_score"] for row in comparisons) / len(comparisons)
                     initial_label = "Strong financial health" if preliminary_score >= 80 else "Good financial health · some watchpoints" if preliminary_score >= 65 else "Average / mixed financial health" if preliminary_score >= 40 else "Weak financial health"
                     st.metric("Initial Financial Health Score", f"{preliminary_score:.0f}/100", delta=initial_label)
-                    st.caption(f"Based on {len(comparisons)} available Revenue/PAT comparisons for {snapshot_period if snapshot_period != 'All periods' else 'the latest available quarter'}.")
+                    pending_used = upload_df.get("_review_status", pd.Series(dtype=str)).astype(str).str.contains("Pending", case=False).any()
+                    score_basis = "includes pending Deep Search candidates; provisional until reviewed" if pending_used else "based on upload-stage and reviewed enrichment values"
+                    st.caption(f"Based on {len(comparisons)} available Revenue/PAT comparisons for {snapshot_period if snapshot_period != 'All periods' else 'the latest available quarter'}; {score_basis}.")
                     st.dataframe(pd.DataFrame(comparisons)[["Metric", "Comparison", "Change"]], use_container_width=True, hide_index=True)
                 else:
                     st.info("Not enough trend data available to calculate an initial Financial Health Score. A previous quarter or comparable prior-year quarter is required.")
