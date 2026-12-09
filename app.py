@@ -755,6 +755,25 @@ def process_file(upload, company, batch_id, ticker=""):
             batch_id, result["bucket"], result["readability"], result["completeness"],
             result["metadata"], result["traceability"], result["category"],
         ))
+
+        inserted_document_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+    # Automatically scan newly uploaded company reports. Findings remain pending
+    # review and are not treated as verified financial facts.
+    auto_enrichment_message = ""
+    if storage_company not in ("Auto-detect", "Needs company assignment"):
+        try:
+            _, auto_candidates = save_enrichment(
+                storage_company, "Company document", upload.name, text,
+                normalized_period, source_document_id=int(inserted_document_id)
+            )
+            auto_enrichment_message = (
+                f" · {len(auto_candidates)} financial candidate(s) queued for review"
+                if auto_candidates else
+                " · no supported financial metric/value pairs detected yet"
+            )
+        except Exception as exc:
+            auto_enrichment_message = f" · automatic financial scan could not complete: {exc}"
     period_label = normalized_period if normalized_period != "Not detected" else "Period not detected"
     company_label = storage_company
     message = (
@@ -762,6 +781,7 @@ def process_file(upload, company, batch_id, ticker=""):
         f"Reporting period: {period_label} · "
         f"Document type: {result['doc_type']} · "
         f"Quality score: {result['score']}/100"
+        f"{auto_enrichment_message}"
     )
     return {
         "outcome": result["bucket"],
