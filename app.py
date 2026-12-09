@@ -494,8 +494,22 @@ def process_file(upload, company, batch_id, ticker=""):
             batch_id, result["bucket"], result["readability"], result["completeness"],
             result["metadata"], result["traceability"], result["category"],
         ))
-    message = f"Quality score: {result['score']}/100"
-    return {"outcome": result["bucket"], "message": message, **result}
+    period_label = normalized_period if normalized_period != "Not detected" else "Period not detected"
+    company_label = storage_company
+    message = (
+        f"Company: {company_label} · "
+        f"Reporting period: {period_label} · "
+        f"Document type: {result['doc_type']} · "
+        f"Quality score: {result['score']}/100"
+    )
+    return {
+        "outcome": result["bucket"],
+        "message": message,
+        "company": company_label,
+        "period": normalized_period,
+        "doc_type": result["doc_type"],
+        **result,
+    }
 
 def load_docs():
     with db() as conn:
