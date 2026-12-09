@@ -1209,26 +1209,69 @@ elif page == "Company Snapshot":
                     fy = fy if fy >= 100 else 2000 + fy
                     return (fy, quarter)
 
-                prelim_df["_period_key"] = prelim_df["Period"].apply(_period_key)
-                prelim_df = prelim_df[prelim_df["_period_key"].notna()].copy()
+                # Build the comparison history from all company documents, even when
+                # the user has selected only one quarter in the snapshot filter.
+                history_rows = []
+                for _, doc in company_docs.iterrows():
+                    period_text = str(doc.get("period") or "Not detected")
+                    for metric_name, field_name in (("Revenue", "revenue"), ("Profit after tax (PAT)", "pat")):
+                        raw_value = doc.get(field_name)
+                        if pd.notna(raw_value) and str(raw_value).strip() not in ("", "Not detected", "None"):
+                            numeric_match = re.search(r"-?\d[\d,]*(?:\.\d+)?", str(raw_value))
+                            if numeric_match:
+                                history_rows.append({
+                                    "Metric": metric_name,
+                                    "Period": period_text,
+                                    "_numeric": float(numeric_match.group(0).replace(",", "")),
+                                    "_doc_id": doc.get("id", 0),
+                                })
+
+                history_df = pd.DataFrame(history_rows)
+                if not history_df.empty:
+                    history_df["_period_key"] = history_df["Period"].apply(_period_key)
+                    history_df = history_df[history_df["_period_key"].notna()].copy()
+                else:
+                    history_df = pd.DataFrame(columns=["Metric", "Period", "_numeric", "_doc_id", "_period_key"])
+
+                target_key = _period_key(snapshot_period) if snapshot_period != "All periods" else None
+                if target_key is None and snapshot_period == "All periods" and not history_df.empty:
+                    target_key = max(history_df["_period_key"].tolist())
+
                 metric_comparisons = []
-                for metric_name in ("Revenue", "Profit after tax (PAT)"):
-                    metric_rows = prelim_df[(prelim_df["Metric"] == metric_name) & prelim_df["_numeric"].notna()].copy()
-                    metric_rows = metric_rows.sort_values("_period_key").drop_duplicates(subset=["_period_key"], keep="last")
-                    by_period = {row["_period_key"]: row["_numeric"] for _, row in metric_rows.iterrows()}
-                    for (fy, quarter), current_value in by_period.items():
+                if target_key is not None and not history_df.empty:
+                    for metric_name in ("Revenue", "Profit after tax (PAT)"):
+                        metric_rows = history_df[
+                            (history_df["Metric"] == metric_name) & history_df["_numeric"].notna()
+                        ].sort_values("_doc_id").drop_duplicates(subset=["_period_key"], keep="last")
+                        by_period = {row["_period_key"]: row["_numeric"] for _, row in metric_rows.iterrows()}
+                        current_value = by_period.get(target_key)
                         if current_value is None:
                             continue
-                        previous_quarter = (fy - 1, 4) if quarter == 1 else (fy, quarter - 1)
-                        previous_year = (fy - 1, quarter)
+
+                        previous_quarter = (target_key[0] - 1, 4) if target_key[1] == 1 else (target_key[0], target_key[1] - 1)
+                        previous_year = (target_key[0] - 1, target_key[1])
+
+                        # QoQ is the primary trend comparison. YoY is an additional
+                        # comparison when the same quarter last year is available.
                         if previous_quarter in by_period and by_period[previous_quarter] != 0:
                             prior = by_period[previous_quarter]
                             change = (current_value - prior) / abs(prior) * 100
-                            metric_comparisons.append({"Metric": metric_name, "Comparison": f"FY{str(fy)[-2:]} Q{quarter} vs prior quarter", "Change": f"{change:+.1f}%", "_score": max(0, min(100, 50 + change * 2))})
+                            metric_comparisons.append({
+                                "Metric": metric_name,
+                                "Comparison": "QoQ",
+                                "Change": f"{change:+.1f}%",
+                                "_score": max(0, min(100, 50 + change * 2)),
+                            })
                         if previous_year in by_period and by_period[previous_year] != 0:
                             prior = by_period[previous_year]
                             change = (current_value - prior) / abs(prior) * 100
-                            metric_comparisons.append({"Metric": metric_name, "Comparison": f"FY{str(fy)[-2:]} Q{quarter} vs same quarter prior year", "Change": f"{change:+.1f}%", "_score": max(0, min(100, 50 + change))})
+                            metric_comparisons.append({
+                                "Metric": metric_name,
+                                "Comparison": "YoY",
+                                "Change": f"{change:+.1f}%",
+                                "_score": max(0, min(100, 50 + change)),
+                            })
+
                 if metric_comparisons:
                     comparison_df = pd.DataFrame(metric_comparisons)
                     preliminary_score = sum(row["_score"] for row in metric_comparisons) / len(metric_comparisons)
@@ -1241,10 +1284,10 @@ elif page == "Company Snapshot":
                     else:
                         preliminary_label = "Weak financial performance"
                     st.metric("Preliminary company performance score", f"{preliminary_score:.0f}/100", delta=preliminary_label)
-                    st.caption(f"Uses {len(metric_comparisons)} available Revenue/PAT comparisons. QoQ is used when the immediately preceding quarter exists; YoY is added when the same quarter in the prior financial year exists.")
+                    st.caption(f"Assessment for {snapshot_period if snapshot_period != 'All periods' else 'the latest available quarter'}. Uses available QoQ comparisons and adds YoY comparisons when prior-year data exists.")
                     st.dataframe(comparison_df[["Metric", "Comparison", "Change"]], use_container_width=True, hide_index=True)
                 else:
-                    st.info("Financial values were extracted, but no comparable preceding quarter or same quarter in the prior financial year is available yet. The score will become more informative as quarterly history accumulates.")
+                    st.info("Not enough trend data available to calculate a performance score for this quarter. A preceding quarter (or comparable prior-year quarter) is needed.")
             else:
                 st.info("Company documents are available, but the upload-stage parser did not capture Revenue or PAT values. Enrichment can add further metric candidates.")
         else:
