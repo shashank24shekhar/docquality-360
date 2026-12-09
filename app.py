@@ -833,10 +833,11 @@ st.sidebar.caption("POC · Rule-based baseline scoring")
 with st.sidebar.expander("⚠️ Reset workspace data"):
     st.warning("Permanently deletes all uploaded PDFs, document records, processing attempts, batches, enrichment runs, extracted metrics, URL history and custom metric definitions from this local workspace.")
     reset_confirmation = st.text_input("Type RESET ALL DATA to confirm", key="reset_all_data_confirmation")
-    if st.button("Delete all workspace data", type="primary", disabled=reset_confirmation != "RESET ALL DATA", use_container_width=True):
+    if st.session_state.get("reset_all_data_done"):
+        st.success("Workspace data has been cleared. The application and company configuration remain available.")
+    if st.button("Delete all workspace data", type="primary", disabled=(reset_confirmation != "RESET ALL DATA" or st.session_state.get("reset_all_data_done", False)), use_container_width=True):
         reset_all_workspace_data()
-        st.session_state["reset_all_data_confirmation"] = ""
-        st.success("Workspace data cleared. The application and company configuration remain available.")
+        st.session_state["reset_all_data_done"] = True
         st.rerun()
 
 st.title("DocQuality 360")
