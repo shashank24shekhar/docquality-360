@@ -822,12 +822,25 @@ if page == "Overview":
         upload_score = None
         extraction_proxy = None
 
+    with db() as conn:
+        enrichment_view = pd.read_sql_query(
+            "SELECT DISTINCT company, reporting_period, metric FROM enrichment_metrics",
+            conn,
+        )
+    if not enrichment_view.empty:
+        enrichment_view = enrichment_view[enrichment_view["company"].isin(overview_df["company"].unique())]
+        if selected_period != "All reporting periods":
+            enrichment_view = enrichment_view[enrichment_view["reporting_period"] == selected_period]
+        enrichment_score = min(100, round(enrichment_view["metric"].nunique() / max(len(METRIC_RULES), 1) * 100)) if not enrichment_view.empty else None
+    else:
+        enrichment_score = None
+
     score_cols = st.columns(4)
     score_cards = [
         ("Upload score", f"{upload_score:.0f}/100" if upload_score is not None else "—", "Current document-quality baseline", "Document readability & completeness"),
         ("Extraction score", f"{extraction_proxy:.0f}/100" if extraction_proxy is not None else "—", "Prototype proxy · text + Revenue/PAT capture", "Not a verified extraction-accuracy score"),
-        ("Enrichment score", "Not scored", "Normalization engine not implemented", "Will score currency, units, periods & mapping"),
-        ("Validation score", "Not scored", "Validation rules not implemented", "Will score consistency & provenance"),
+        ("Enrichment score", f"{enrichment_score}/100" if enrichment_score is not None else "—", "Tracked metric coverage across enriched sources", f"{enrichment_view['metric'].nunique() if enrichment_score is not None else 0} of {len(METRIC_RULES)} metric types captured · not accuracy"),
+        ("Validation score", "WIP", "Validation rules not implemented", "Consistency & provenance checks planned"),
     ]
     for col, (label, value, hint, foot) in zip(score_cols, score_cards):
         with col:
@@ -846,7 +859,13 @@ if page == "Overview":
             fig.update_traces(line=dict(width=4), marker=dict(size=12), textposition="top center")
             fig.update_layout(height=330, margin=dict(l=15,r=15,t=25,b=65), yaxis_title="Score / 100", xaxis_title="", showlegend=False)
             st.plotly_chart(fig, use_container_width=True)
-            st.caption("Only stages with measurable signals are plotted. Enrichment and validation will appear once those capabilities and stage-level records are implemented.")
+            if enrichment_score is not None:
+                stage_chart = pd.concat([stage_chart, pd.DataFrame({"Stage":["Enrichment · metric coverage"],"Score":[enrichment_score]})], ignore_index=True)
+                fig = px.line(stage_chart, x="Stage", y="Score", markers=True, range_y=[0,100], text="Score")
+                fig.update_traces(line=dict(width=4), marker=dict(size=12), textposition="top center")
+                fig.update_layout(height=330, margin=dict(l=15,r=15,t=25,b=65), yaxis_title="Score / 100", xaxis_title="", showlegend=False)
+                st.plotly_chart(fig, use_container_width=True)
+            st.caption("Enrichment score is coverage of distinct tracked metric types found in enriched sources, not correctness. Validation remains WIP.")
         else:
             st.info("Upload company documents to start measuring stage-level quality. The chart will populate as soon as the first PDFs are processed.")
         st.caption("Upload score uses the current rule-based document quality score. Extraction score is an illustrative POC proxy based on text density and whether Revenue/PAT candidates were found; it is not ground-truth accuracy.")
@@ -1110,6 +1129,18 @@ elif page == "Validation & Exceptions":
 elif page == "Enrichment Centre":
     st.header("Enrichment Centre")
     st.caption("V1: deterministic extraction and normalization from uploaded company reports, plus user-supplied public URLs. No LLM/API calls are made in this release.")
+    nav_col, _ = st.columns([1, 3])
+    with nav_col:
+        if st.button("← Back to Overview", key="enrichment_back_overview"):
+            st.session_state["workspace_navigation_target"] = "Overview"
+            st.rerun()
+    completed_notice = st.session_state.pop("enrichment_completion_notice", None)
+    if completed_notice:
+        st.success(completed_notice["message"])
+        notice_cols = st.columns(2)
+        notice_cols[0].metric("Enrichment score", f"{completed_notice['score']}/100")
+        notice_cols[1].metric("Distinct metrics captured", completed_notice["metric_count"])
+        st.caption("Coverage score = distinct tracked metric types found ÷ total tracked metric types. It measures coverage, not extraction correctness.")
     if df.empty:
         st.info("Upload company PDFs first. Enrichment runs against documents already stored in this workspace.")
     else:
@@ -1128,6 +1159,7 @@ elif page == "Enrichment Centre":
             if st.button("Enrich uploaded reports", type="primary", disabled=selected_docs.empty):
                 total_candidates=0
                 run_ids=[]
+                captured_metric_names=set()
                 progress=st.progress(0)
                 for idx, (_, doc) in enumerate(selected_docs.iterrows(), start=1):
                     source_path=doc.get("source_path")
@@ -1139,11 +1171,19 @@ elif page == "Enrichment Centre":
                         if encrypted: continue
                         run_id, candidates=save_enrichment(company,"Company document",doc["filename"],text,doc["period"],source_document_id=int(doc["id"]))
                         total_candidates += len(candidates)
+                        captured_metric_names.update(item["metric"] for item in candidates)
                         run_ids.append(run_id)
                     except Exception as exc:
                         st.warning(f"Could not enrich {doc['filename']}: {exc}")
                     progress.progress(idx/max(len(selected_docs),1))
-                st.success(f"Internal enrichment complete: {total_candidates} metric candidates captured across {len(run_ids)} document runs.")
+                metric_count = len(captured_metric_names)
+                completion_score = min(100, round(metric_count / max(len(METRIC_RULES), 1) * 100))
+                completion_message = f"Internal enrichment complete: {total_candidates} metric candidates captured across {len(run_ids)} document runs."
+                st.session_state["enrichment_completion_notice"] = {
+                    "message": completion_message,
+                    "score": completion_score,
+                    "metric_count": metric_count,
+                }
                 st.rerun()
 
             st.divider()
