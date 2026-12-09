@@ -301,6 +301,10 @@ def init_db():
                 confidence TEXT, created_at TEXT
             )
         """)
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(enrichment_metrics)").fetchall()}
+        if "review_status" not in columns:
+            conn.execute("ALTER TABLE enrichment_metrics ADD COLUMN review_status TEXT DEFAULT 'Pending review'")
+        conn.execute("UPDATE enrichment_metrics SET review_status='Pending review' WHERE review_status IS NULL OR review_status=''")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_enrichment_company ON enrichment_metrics(company)")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS custom_metric_catalog (
@@ -1039,7 +1043,7 @@ if page == "Overview":
 
 elif page == "Company Snapshot":
     st.header("Company Snapshot")
-    st.caption("A consolidated view of reported financial metric candidates, with a cautious rule-based assessment.")
+    st.caption("A business-friendly view of reviewed financial information. Unreviewed parser candidates are kept separate and never drive the company assessment.")
     companies = sorted([c for c in df["company"].dropna().unique().tolist() if c not in ("Auto-detect", "Needs company assignment")]) if not df.empty else []
     with db() as conn:
         enriched_companies = pd.read_sql_query("SELECT DISTINCT company FROM enrichment_metrics ORDER BY company", conn)
@@ -1049,89 +1053,131 @@ elif page == "Company Snapshot":
     else:
         selected_snapshot_company = st.selectbox("Company", companies, key="snapshot_company")
         with db() as conn:
-            snapshot_all = pd.read_sql_query(
-                "SELECT * FROM enrichment_metrics WHERE company=? ORDER BY created_at DESC, id DESC",
-                conn, params=(selected_snapshot_company,)
-            )
+            snapshot_all = pd.read_sql_query("SELECT * FROM enrichment_metrics WHERE company=? ORDER BY created_at DESC, id DESC", conn, params=(selected_snapshot_company,))
         period_options = ["All periods"] + sorted([p for p in snapshot_all["reporting_period"].dropna().unique().tolist() if p and p != "Not detected"], reverse=True)
         snapshot_period = st.selectbox("Reporting period (optional)", period_options, key="snapshot_period")
         snapshot = snapshot_all if snapshot_period == "All periods" else snapshot_all[snapshot_all["reporting_period"] == snapshot_period]
         if snapshot.empty:
-            st.info("No enriched financial metrics are available for this selection. Run Enrichment Centre for this company and period.")
+            st.info("No enrichment observations found. Run Enrichment Centre first.")
         else:
-            st.subheader("Financial and operating metrics")
-            latest = snapshot.drop_duplicates(subset=["metric"], keep="first").copy()
-            display_cols = ["metric","reported_value","normalized_value","normalized_unit","reporting_period","classification","source_name","confidence"]
-            st.dataframe(latest[display_cols], use_container_width=True, hide_index=True)
-            st.caption("Values are extracted candidates. They remain unclassified and require review before investment or business decisions.")
-            with st.expander("Historical metric observations"):
-                st.dataframe(snapshot[display_cols], use_container_width=True, hide_index=True)
+            status = snapshot["review_status"].fillna("Pending review")
+            reviewed = snapshot[status.isin(["Reviewed", "Validated"])].copy()
+            pending = snapshot[~status.isin(["Reviewed", "Validated", "Rejected"])].copy()
+            rejected = snapshot[status == "Rejected"].copy()
+
+            st.subheader("Financial highlights")
+            highlight_names = ["Revenue", "EBITDA", "EBITDA margin", "Profit after tax (PAT)", "EPS"]
+            highlight_cols = st.columns(5)
+            for col, metric_name in zip(highlight_cols, highlight_names):
+                subset = reviewed[reviewed["metric"] == metric_name]
+                with col:
+                    st.markdown(f"**{metric_name}**")
+                    if subset.empty:
+                        st.markdown("—")
+                        st.caption("Not yet reviewed")
+                    else:
+                        record = subset.iloc[0]
+                        value = record["normalized_value"]
+                        unit = record["normalized_unit"] or record["currency"] or ""
+                        st.markdown(f"**{value:g} {unit}**" if pd.notna(value) else f"**{record['reported_value']}**")
+                        st.caption(record["reporting_period"])
+
+            st.subheader("Financial performance")
+            if reviewed.empty:
+                st.info("No values have been reviewed yet. Review candidates below before using them in the snapshot.")
+            else:
+                friendly = reviewed.drop_duplicates(subset=["metric","reporting_period"], keep="first").copy()
+                friendly["Metric"] = friendly["metric"]
+                friendly["Reported value"] = friendly.apply(lambda r: (f"{r['normalized_value']:g} {r['normalized_unit']}" if pd.notna(r["normalized_value"]) else str(r["reported_value"])), axis=1)
+                friendly["Period"] = friendly["reporting_period"].replace({"Not detected":"Period not identified"})
+                friendly["Source"] = friendly["source_name"]
+                friendly["Review status"] = friendly["review_status"]
+                st.dataframe(friendly[["Metric","Reported value","Period","Source","Review status"]], use_container_width=True, hide_index=True)
+                with st.expander("Historical performance"):
+                    st.dataframe(friendly[["Metric","Reported value","Period","Source"]], use_container_width=True, hide_index=True)
 
             st.divider()
-            st.subheader("Company financial assessment")
-            st.caption("Initial rule-based assessment using the agreed weights: revenue growth 20%, profitability and margins 25%, cash flow 20%, debt 15%, EPS 10%, R&D / investment 10%. It is not an investment recommendation.")
+            st.subheader("Source & extraction review")
+            st.caption("Check the extracted value against its evidence and original source. Accept only when the metric, number, unit and reporting period match the source.")
+            if pending.empty:
+                st.success("There are no pending metric candidates for this selection.")
+            else:
+                pending_ids = pending["id"].astype(int).tolist()
+                selected_id = st.selectbox("Candidate to review", pending_ids, format_func=lambda x: f"{pending.loc[pending['id']==x,'metric'].iloc[0]} · {pending.loc[pending['id']==x,'reported_value'].iloc[0]} · {pending.loc[pending['id']==x,'reporting_period'].iloc[0]}", key="snapshot_review_candidate")
+                candidate = pending[pending["id"] == selected_id].iloc[0]
+                left, right = st.columns(2)
+                with left:
+                    st.markdown(f"**Source:** {candidate['source_name']}")
+                    st.markdown(f"**Extracted value:** {candidate['reported_value']} {candidate['normalized_unit'] or ''}")
+                    st.markdown(f"**Reporting period:** {candidate['reporting_period']}")
+                    st.markdown(f"**Candidate unit:** {candidate['normalized_unit'] or 'Not identified'}")
+                with right:
+                    st.markdown("**Evidence snippet**")
+                    st.write(candidate["evidence"] or "No evidence snippet stored.")
+                    if candidate.get("source_url"):
+                        st.markdown(f"[Open source]({candidate['source_url']})")
+                c1,c2,c3 = st.columns(3)
+                with c1:
+                    if st.button("Accept as reviewed", key="accept_metric_candidate"):
+                        with db() as conn:
+                            conn.execute("UPDATE enrichment_metrics SET review_status='Reviewed', classification='User reviewed' WHERE id=?", (int(selected_id),))
+                        st.rerun()
+                with c2:
+                    if st.button("Validate", key="validate_metric_candidate"):
+                        with db() as conn:
+                            conn.execute("UPDATE enrichment_metrics SET review_status='Validated', classification='User validated' WHERE id=?", (int(selected_id),))
+                        st.rerun()
+                with c3:
+                    if st.button("Reject candidate", key="reject_metric_candidate"):
+                        with db() as conn:
+                            conn.execute("UPDATE enrichment_metrics SET review_status='Rejected', classification='Rejected candidate' WHERE id=?", (int(selected_id),))
+                        st.rerun()
+
+            with st.expander(f"Extraction diagnostics · {len(pending)} pending · {len(rejected)} rejected"):
+                diagnostic = snapshot.copy()
+                diagnostic["Review status"] = diagnostic["review_status"].fillna("Pending review")
+                st.dataframe(diagnostic[["metric","reported_value","normalized_value","normalized_unit","reporting_period","Review status","source_name","confidence","evidence"]], use_container_width=True, hide_index=True)
+
+            st.divider()
+            st.subheader("Company assessment")
             if snapshot_period != "All periods":
-                st.info("A single-period view cannot establish growth trends. Select All periods to enable trend-based assessment.")
+                st.info("Select All periods to assess trends. A single period cannot establish direction of travel.")
+            elif reviewed.empty:
+                st.warning("Insufficient reviewed data. Review financial candidates before a company assessment can be generated.")
             else:
                 by_metric = {}
-                for metric_name, metric_group in snapshot_all.groupby("metric"):
-                    usable = metric_group.dropna(subset=["normalized_value"]).copy()
-                    # Collapse duplicate source claims within a reporting period to the latest stored observation.
-                    usable = usable.sort_values("created_at").drop_duplicates(subset=["reporting_period"], keep="last")
+                for metric_name, group in reviewed.groupby("metric"):
+                    usable = group.dropna(subset=["normalized_value"]).copy().sort_values("created_at").drop_duplicates(subset=["reporting_period"], keep="last")
                     by_metric[metric_name] = usable.sort_values("reporting_period")
                 def _trend_points(metric_names, positive=True):
                     groups = [by_metric[m] for m in metric_names if m in by_metric and not by_metric[m].empty]
-                    if not groups:
-                        return None
                     scores = []
                     for group in groups:
                         vals = pd.to_numeric(group["normalized_value"], errors="coerce").dropna().tolist()
-                        if len(vals) < 2 or vals[-2] == 0:
-                            continue
+                        if len(vals) < 2 or vals[-2] == 0: continue
                         change = (vals[-1] - vals[-2]) / abs(vals[-2])
-                        if positive:
-                            scores.append(100 if change > 0.05 else 0 if change < -0.05 else 50)
-                        else:
-                            scores.append(100 if change < -0.05 else 0 if change > 0.05 else 50)
+                        scores.append(100 if (change > 0.05 if positive else change < -0.05) else 0 if abs(change) > 0.05 else 50)
                     return sum(scores)/len(scores) if scores else None
-                revenue_score = _trend_points(["Revenue"])
-                profitability_score = _trend_points(["EBITDA","Profit after tax (PAT)","EBITDA margin","PAT margin","Gross margin"])
-                cash_score = _trend_points(["Operating cash flow"])
-                debt_score = _trend_points(["Net debt"], positive=False)
-                eps_score = _trend_points(["EPS"])
-                rd_score = _trend_points(["R&D expenditure"])
-                weighted = [(revenue_score,20),(profitability_score,25),(cash_score,20),(debt_score,15),(eps_score,10),(rd_score,10)]
-                available_weight = sum(weight for score,weight in weighted if score is not None)
+                signals = [
+                    (_trend_points(["Revenue"]),20),
+                    (_trend_points(["EBITDA","Profit after tax (PAT)","EBITDA margin","PAT margin","Gross margin"]),25),
+                    (_trend_points(["Operating cash flow"]),20),
+                    (_trend_points(["Net debt"], positive=False),15),
+                    (_trend_points(["EPS"]),10),
+                    (_trend_points(["R&D expenditure"]),10),
+                ]
+                available_weight = sum(weight for score,weight in signals if score is not None)
                 if available_weight < 40:
-                    st.warning("Insufficient data: fewer than 40% of weighted assessment dimensions have usable metric observations. No company rating is assigned.")
+                    st.warning("Insufficient reviewed trend coverage across assessment dimensions. No company rating is assigned.")
                 else:
-                    total_score = sum(score*weight for score,weight in weighted if score is not None) / available_weight
-                    if total_score >= 80:
-                        assessment = "Strong financial performance"
-                        explanation = "The available indicators show broad improvement across growth, profitability and financial resilience."
-                    elif total_score >= 65:
-                        assessment = "Good performance with some watchpoints"
-                        explanation = "Most available indicators are positive, but selected areas warrant monitoring."
-                    elif total_score >= 40:
-                        assessment = "Average / Mixed performance"
-                        explanation = "The available indicators are mixed, with no consistent positive or negative direction."
-                    else:
-                        assessment = "Weak financial performance"
-                        explanation = "Multiple available indicators point to deterioration or financial pressure."
-                    st.metric("Assessment", assessment, f"Rule score {total_score:.0f}/100")
-                    st.write(explanation)
-                    st.caption(f"Assessment coverage: {available_weight}% of weighted dimensions. Missing dimensions are excluded and weights are proportionally rescaled.")
-                    detail = pd.DataFrame([
-                        {"Dimension":"Revenue growth","Weight":"20%","Available score":revenue_score},
-                        {"Dimension":"Profitability & margins","Weight":"25%","Available score":profitability_score},
-                        {"Dimension":"Operating cash flow","Weight":"20%","Available score":cash_score},
-                        {"Dimension":"Net debt trend","Weight":"15%","Available score":debt_score},
-                        {"Dimension":"EPS trend","Weight":"10%","Available score":eps_score},
-                        {"Dimension":"R&D / investment trend","Weight":"10%","Available score":rd_score},
-                    ])
-                    st.dataframe(detail, use_container_width=True, hide_index=True)
-                    st.warning("This is an experimental trend proxy. It compares the two most recently stored numeric observations, which may not be consecutive or directly comparable reporting periods. Review source values before relying on it.")
-
+                    score = sum(value*weight for value,weight in signals if value is not None)/available_weight
+                    if score >= 80: label,reason = "Strong financial performance","Reviewed indicators show broad improvement."
+                    elif score >= 65: label,reason = "Good performance with some watchpoints","Most reviewed indicators are positive, with selected areas to monitor."
+                    elif score >= 40: label,reason = "Average / Mixed performance","Reviewed indicators show a mixed direction."
+                    else: label,reason = "Weak financial performance","Multiple reviewed indicators point to deterioration."
+                    st.metric("Company assessment", label, f"Rule score {score:.0f}/100")
+                    st.write(reason)
+                    st.caption(f"{available_weight}% assessment weight supported by reviewed trend data. Directional indicator only; not investment advice.")
 
 elif page == "Upload Documents":
     st.header("Build a document collection")
