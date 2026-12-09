@@ -718,11 +718,13 @@ def make_batch(files, company, batch_name, ticker=""):
 
 st.sidebar.title("📊 DocQuality 360")
 st.sidebar.caption("Document Quality & Intelligence Observability")
-page = st.sidebar.radio(
-    "Workspace",
-    ["Overview", "Upload Documents", "Extraction Analytics", "Metadata & Enrichment",
-     "Enrichment Centre", "Validation & Exceptions", "Company Comparison", "Document Explorer"],
-)
+workspace_pages = [
+    "Overview", "Upload Documents", "Extraction Analytics", "Metadata & Enrichment",
+    "Enrichment Centre", "Validation & Exceptions", "Company Comparison", "Document Explorer",
+]
+navigation_target = st.session_state.pop("workspace_navigation_target", "Overview")
+workspace_index = workspace_pages.index(navigation_target) if navigation_target in workspace_pages else 0
+page = st.sidebar.radio("Workspace", workspace_pages, index=workspace_index)
 st.sidebar.divider()
 st.sidebar.caption("POC · Rule-based baseline scoring")
 
@@ -734,6 +736,13 @@ df = load_docs()
 if page == "Overview":
     st.header("Company intelligence quality pipeline")
     st.caption("See how source documents become structured, normalized and decision-ready company information.")
+
+    action_col, _ = st.columns([1, 3])
+    with action_col:
+        if st.button("✨ Enrich uploaded reports", type="primary", use_container_width=True):
+            st.session_state["workspace_navigation_target"] = "Enrichment Centre"
+            st.rerun()
+    st.caption("Go to the Enrichment Centre to extract financial metric candidates from your uploaded company reports.")
 
     # Dashboard styling
     st.markdown("""
