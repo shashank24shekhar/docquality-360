@@ -1,0 +1,20 @@
+# Database and local application data
+*.db
+*.sqlite
+*.sqlite3
+data/uploads/
+data/
+
+# Streamlit secrets
+.streamlit/secrets.toml
+
+# Python generated files
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.env.*
+
+# OS files
+.DS_Store
