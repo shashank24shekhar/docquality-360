@@ -1151,182 +1151,182 @@ elif page == "Enrichment Centre":
         company = st.selectbox("Company to enrich", company_options, key="enrich_company")
         is_general_collection = company == general_option
         company_docs = eligible if is_general_collection else eligible[eligible["company"] == company]
-            periods = ["All periods"] + sorted([p for p in company_docs["period"].dropna().unique() if p and p != "Not detected"])
-            period_choice = st.selectbox("Reporting period", periods, key="enrich_period")
-            selected_docs = company_docs if period_choice == "All periods" else company_docs[company_docs["period"] == period_choice]
-            st.write(f"**Internal documents available:** {len(selected_docs)}")
-            st.caption("The V1 parser captures candidate financial values from text and retains evidence snippets. It does not yet perform OCR, robust table extraction or ground-truth accuracy scoring.")
+        periods = ["All periods"] + sorted([p for p in company_docs["period"].dropna().unique() if p and p != "Not detected"])
+        period_choice = st.selectbox("Reporting period", periods, key="enrich_period")
+        selected_docs = company_docs if period_choice == "All periods" else company_docs[company_docs["period"] == period_choice]
+        st.write(f"**Internal documents available:** {len(selected_docs)}")
+        st.caption("The V1 parser captures candidate financial values from text and retains evidence snippets. It does not yet perform OCR, robust table extraction or ground-truth accuracy scoring.")
 
-            with st.expander("＋ Add more company documents", expanded=False):
-                additional_files = st.file_uploader(
-                    "Upload additional PDFs for this company",
-                    type=["pdf"], accept_multiple_files=True, key="enrichment_additional_files",
-                    help="These files are added to the selected company's document collection and become available for enrichment.",
+        with st.expander("＋ Add more company documents", expanded=False):
+            additional_files = st.file_uploader(
+                "Upload additional PDFs for this company",
+                type=["pdf"], accept_multiple_files=True, key="enrichment_additional_files",
+                help="These files are added to the selected company's document collection and become available for enrichment.",
+            )
+            default_batch_name = (
+                "General collection upload" if is_general_collection
+                else f"{company} enrichment additions"
+            )
+            additional_batch_name = st.text_input(
+                "Batch name (optional)", value=default_batch_name,
+                key=f"enrichment_additional_batch_{'general' if is_general_collection else _norm_text(company).replace(' ', '_')}",
+            )
+            if is_general_collection:
+                st.caption("General collection uses the existing company-detection logic: filename and PDF text are checked to assign each document to a recognized company. Unmatched or ambiguous documents are kept for manual assignment.")
+            if st.button("Add documents to this company", key="enrichment_add_documents", disabled=not additional_files):
+                progress_bar = st.progress(0, text="Starting document processing…")
+                current_file = st.empty()
+
+                def update_enrichment_upload_progress(index, total, filename, result):
+                    progress_bar.progress(index / max(total, 1), text=f"Processed {index} of {total} documents")
+                    current_file.caption(f"Latest: {filename} · {result.get('outcome', 'Unknown')}")
+
+                batch_id, outcomes = make_batch(
+                    additional_files,
+                    "Auto-detect" if is_general_collection else company,
+                    additional_batch_name or default_batch_name,
+                    progress_callback=update_enrichment_upload_progress,
                 )
-                default_batch_name = (
-                    "General collection upload" if is_general_collection
-                    else f"{company} enrichment additions"
-                )
-                additional_batch_name = st.text_input(
-                    "Batch name (optional)", value=default_batch_name,
-                    key=f"enrichment_additional_batch_{'general' if is_general_collection else _norm_text(company).replace(' ', '_')}",
-                )
-                if is_general_collection:
-                    st.caption("General collection uses the existing company-detection logic: filename and PDF text are checked to assign each document to a recognized company. Unmatched or ambiguous documents are kept for manual assignment.")
-                if st.button("Add documents to this company", key="enrichment_add_documents", disabled=not additional_files):
-                    progress_bar = st.progress(0, text="Starting document processing…")
-                    current_file = st.empty()
-
-                    def update_enrichment_upload_progress(index, total, filename, result):
-                        progress_bar.progress(index / max(total, 1), text=f"Processed {index} of {total} documents")
-                        current_file.caption(f"Latest: {filename} · {result.get('outcome', 'Unknown')}")
-
-                    batch_id, outcomes = make_batch(
-                        additional_files,
-                        "Auto-detect" if is_general_collection else company,
-                        additional_batch_name or default_batch_name,
-                        progress_callback=update_enrichment_upload_progress,
-                    )
-                    added = sum(1 for _, result in outcomes if result.get("outcome") in ("Good", "Average", "Poor"))
-                    st.session_state["enrichment_upload_result"] = {
-                        "batch_id": batch_id,
-                        "outcomes": outcomes,
-                        "added": added,
-                        "total": len(outcomes),
-                    }
-                    st.rerun()
-
-            upload_result = st.session_state.pop("enrichment_upload_result", None)
-            if upload_result:
-                destination_label = "the general collection (company auto-detection)" if is_general_collection else company
-                st.success(
-                    f"Batch {upload_result['batch_id']} processed: "
-                    f"{upload_result['added']} of {upload_result['total']} PDF(s) added to {destination_label}."
-                )
-                for filename, result in upload_result["outcomes"]:
-                    outcome = result.get("outcome", "Error")
-                    message = result.get("message", "No processing details were returned.")
-                    if outcome == "Good":
-                        st.success(f"{filename}: {message}")
-                    elif outcome in ("Average", "Poor", "Duplicate", "Needs review", "Company mismatch"):
-                        st.warning(f"{filename}: {message}")
-                    else:
-                        st.error(f"{filename}: {message}")
-                st.info("The company collection has been refreshed. Newly added documents are now available in the internal enrichment workflow.")
-
-            if st.button("Enrich uploaded reports", type="primary", disabled=selected_docs.empty):
-                total_candidates=0
-                run_ids=[]
-                captured_metric_names=set()
-                progress=st.progress(0)
-                for idx, (_, doc) in enumerate(selected_docs.iterrows(), start=1):
-                    source_path=doc.get("source_path")
-                    full_path=(BASE_DIR / source_path) if isinstance(source_path,str) and source_path else None
-                    if not full_path or not full_path.exists():
-                        continue
-                    try:
-                        text, pages, encrypted=extract_pdf(full_path.read_bytes())
-                        if encrypted: continue
-                        document_company = doc["company"] if is_general_collection else company
-                        run_id, candidates=save_enrichment(document_company,"Company document",doc["filename"],text,doc["period"],source_document_id=int(doc["id"]))
-                        total_candidates += len(candidates)
-                        captured_metric_names.update(item["metric"] for item in candidates)
-                        run_ids.append(run_id)
-                    except Exception as exc:
-                        st.warning(f"Could not enrich {doc['filename']}: {exc}")
-                    progress.progress(idx/max(len(selected_docs),1))
-                metric_count = len(captured_metric_names)
-                completion_score = min(100, round(metric_count / max(len(METRIC_RULES), 1) * 100))
-                completion_scope = "the general collection" if is_general_collection else company
-                completion_message = f"Internal enrichment complete for {completion_scope}: {total_candidates} metric candidates captured across {len(run_ids)} document runs."
-                st.session_state["enrichment_completion_notice"] = {
-                    "message": completion_message,
-                    "score": completion_score,
-                    "metric_count": metric_count,
+                added = sum(1 for _, result in outcomes if result.get("outcome") in ("Good", "Average", "Poor"))
+                st.session_state["enrichment_upload_result"] = {
+                    "batch_id": batch_id,
+                    "outcomes": outcomes,
+                    "added": added,
+                    "total": len(outcomes),
                 }
                 st.rerun()
 
-            st.divider()
-            st.subheader("Add an exact URL")
+        upload_result = st.session_state.pop("enrichment_upload_result", None)
+        if upload_result:
+            destination_label = "the general collection (company auto-detection)" if is_general_collection else company
+            st.success(
+                f"Batch {upload_result['batch_id']} processed: "
+                f"{upload_result['added']} of {upload_result['total']} PDF(s) added to {destination_label}."
+            )
+            for filename, result in upload_result["outcomes"]:
+                outcome = result.get("outcome", "Error")
+                message = result.get("message", "No processing details were returned.")
+                if outcome == "Good":
+                    st.success(f"{filename}: {message}")
+                elif outcome in ("Average", "Poor", "Duplicate", "Needs review", "Company mismatch"):
+                    st.warning(f"{filename}: {message}")
+                else:
+                    st.error(f"{filename}: {message}")
+            st.info("The company collection has been refreshed. Newly added documents are now available in the internal enrichment workflow.")
+
+        if st.button("Enrich uploaded reports", type="primary", disabled=selected_docs.empty):
+            total_candidates=0
+            run_ids=[]
+            captured_metric_names=set()
+            progress=st.progress(0)
+            for idx, (_, doc) in enumerate(selected_docs.iterrows(), start=1):
+                source_path=doc.get("source_path")
+                full_path=(BASE_DIR / source_path) if isinstance(source_path,str) and source_path else None
+                if not full_path or not full_path.exists():
+                    continue
+                try:
+                    text, pages, encrypted=extract_pdf(full_path.read_bytes())
+                    if encrypted: continue
+                    document_company = doc["company"] if is_general_collection else company
+                    run_id, candidates=save_enrichment(document_company,"Company document",doc["filename"],text,doc["period"],source_document_id=int(doc["id"]))
+                    total_candidates += len(candidates)
+                    captured_metric_names.update(item["metric"] for item in candidates)
+                    run_ids.append(run_id)
+                except Exception as exc:
+                    st.warning(f"Could not enrich {doc['filename']}: {exc}")
+                progress.progress(idx/max(len(selected_docs),1))
+            metric_count = len(captured_metric_names)
+            completion_score = min(100, round(metric_count / max(len(METRIC_RULES), 1) * 100))
+            completion_scope = "the general collection" if is_general_collection else company
+            completion_message = f"Internal enrichment complete for {completion_scope}: {total_candidates} metric candidates captured across {len(run_ids)} document runs."
+            st.session_state["enrichment_completion_notice"] = {
+                "message": completion_message,
+                "score": completion_score,
+                "metric_count": metric_count,
+            }
+            st.rerun()
+
+        st.divider()
+        st.subheader("Add an exact URL")
+        if is_general_collection:
+            st.info("Select a specific company above to enrich an external URL. General collection mode is for uploading mixed-company PDFs and automatically assigning each document.")
+        else:
+            st.caption("The URL is first checked for a matching company and relevant financial content. If either check fails, it is rejected before metric extraction or any LLM processing. V1 does not call an LLM.")
+            article_url=st.text_input("Public article, announcement or research PDF URL",placeholder="https://...")
+        if not is_general_collection and st.button("Validate URL and enrich", key="enrich_url"):
+            if not article_url.strip():
+                st.error("Paste a URL first.")
+            else:
+                try:
+                    article_text, final_url, source_kind=fetch_article_text(article_url.strip())
+                    normalized_article=_norm_text(article_text)
+                    aliases=COMPANY_ALIASES.get(company,[company])
+                    company_match=any(re.search(r"(?<![a-z0-9])"+re.escape(_norm_text(alias))+r"(?![a-z0-9])",normalized_article) for alias in aliases if _norm_text(alias))
+                    financial_hits=[term for term in FINANCIAL_URL_HINTS if term in normalized_article]
+                    detected_company = company if company_match else detect_company_from_content(final_url, article_text)
+                    period = normalize_reporting_period(article_text, None, final_url) or "Not detected"
+                    st.markdown("**URL source assessment**")
+                    st.write(f"**Company match:** {'Yes' if company_match else 'No'}")
+                    st.write(f"**Company identified in source:** {detected_company or 'Not identified'}")
+                    st.write(f"**Reporting period:** {period}")
+                    if not company_match:
+                        st.error(f"Rejected: the retrieved page does not contain a recognizable {company} reference. No metric extraction was run.")
+                        st.metric("Enrichment value added", "0/100")
+                    elif len(article_text.strip())<350 or len(financial_hits)<2:
+                        st.error("Rejected: the page does not contain enough relevant financial or company-analysis content. No metric extraction was run.")
+                        st.metric("Enrichment value added", "0/100")
+                    else:
+                        run_id,candidates=save_enrichment(company,"User URL",final_url,article_text,period,source_url=final_url)
+                        distinct_metrics = len({item["metric"] for item in candidates})
+                        value_score = min(100, 20 + (20 if period != "Not detected" else 0) + min(distinct_metrics, 6) * 10)
+                        st.success(f"Accepted {source_kind}: {len(candidates)} metric candidates captured.")
+                        score_col, count_col = st.columns(2)
+                        score_col.metric("Enrichment value added · heuristic", f"{value_score}/100")
+                        count_col.metric("Distinct metrics captured", distinct_metrics)
+                        st.caption("Heuristic source-value indicator: 20 points for company match, 20 for a detected reporting period and up to 60 for distinct metric candidates. It measures captured coverage, not correctness or investment value.")
+                        if not candidates:
+                            st.warning("The source passed the company/content gate, but no supported metric/value pairs were found.")
+                except Exception as exc:
+                    st.error(f"URL rejected or could not be read: {exc}")
+
+        with db() as conn:
             if is_general_collection:
-                st.info("Select a specific company above to enrich an external URL. General collection mode is for uploading mixed-company PDFs and automatically assigning each document.")
+                metric_rows=pd.read_sql_query("SELECT * FROM enrichment_metrics ORDER BY id DESC",conn)
+                run_rows=pd.read_sql_query("SELECT * FROM enrichment_runs ORDER BY created_at DESC",conn)
             else:
-                st.caption("The URL is first checked for a matching company and relevant financial content. If either check fails, it is rejected before metric extraction or any LLM processing. V1 does not call an LLM.")
-                article_url=st.text_input("Public article, announcement or research PDF URL",placeholder="https://...")
-            if not is_general_collection and st.button("Validate URL and enrich", key="enrich_url"):
-                if not article_url.strip():
-                    st.error("Paste a URL first.")
-                else:
-                    try:
-                        article_text, final_url, source_kind=fetch_article_text(article_url.strip())
-                        normalized_article=_norm_text(article_text)
-                        aliases=COMPANY_ALIASES.get(company,[company])
-                        company_match=any(re.search(r"(?<![a-z0-9])"+re.escape(_norm_text(alias))+r"(?![a-z0-9])",normalized_article) for alias in aliases if _norm_text(alias))
-                        financial_hits=[term for term in FINANCIAL_URL_HINTS if term in normalized_article]
-                        detected_company = company if company_match else detect_company_from_content(final_url, article_text)
-                        period = normalize_reporting_period(article_text, None, final_url) or "Not detected"
-                        st.markdown("**URL source assessment**")
-                        st.write(f"**Company match:** {'Yes' if company_match else 'No'}")
-                        st.write(f"**Company identified in source:** {detected_company or 'Not identified'}")
-                        st.write(f"**Reporting period:** {period}")
-                        if not company_match:
-                            st.error(f"Rejected: the retrieved page does not contain a recognizable {company} reference. No metric extraction was run.")
-                            st.metric("Enrichment value added", "0/100")
-                        elif len(article_text.strip())<350 or len(financial_hits)<2:
-                            st.error("Rejected: the page does not contain enough relevant financial or company-analysis content. No metric extraction was run.")
-                            st.metric("Enrichment value added", "0/100")
-                        else:
-                            run_id,candidates=save_enrichment(company,"User URL",final_url,article_text,period,source_url=final_url)
-                            distinct_metrics = len({item["metric"] for item in candidates})
-                            value_score = min(100, 20 + (20 if period != "Not detected" else 0) + min(distinct_metrics, 6) * 10)
-                            st.success(f"Accepted {source_kind}: {len(candidates)} metric candidates captured.")
-                            score_col, count_col = st.columns(2)
-                            score_col.metric("Enrichment value added · heuristic", f"{value_score}/100")
-                            count_col.metric("Distinct metrics captured", distinct_metrics)
-                            st.caption("Heuristic source-value indicator: 20 points for company match, 20 for a detected reporting period and up to 60 for distinct metric candidates. It measures captured coverage, not correctness or investment value.")
-                            if not candidates:
-                                st.warning("The source passed the company/content gate, but no supported metric/value pairs were found.")
-                    except Exception as exc:
-                        st.error(f"URL rejected or could not be read: {exc}")
+                metric_rows=pd.read_sql_query("SELECT * FROM enrichment_metrics WHERE company=? ORDER BY id DESC",conn,params=(company,))
+                run_rows=pd.read_sql_query("SELECT * FROM enrichment_runs WHERE company=? ORDER BY created_at DESC",conn,params=(company,))
+        st.divider()
+        st.subheader("Recent enrichment sources")
+        st.caption("This history shows which uploaded documents and external URLs have been used for this collection." if is_general_collection else "This history shows which uploaded documents and external URLs have been used for this company.")
+        if run_rows.empty:
+            st.info("No sources have been enriched yet.")
+        else:
+            recent_sources = run_rows[["source_type","source_name","source_url","status","metrics_found","created_at"]].copy()
+            recent_sources = recent_sources.rename(columns={
+                "source_type":"Source type", "source_name":"Document / URL",
+                "source_url":"External URL", "status":"Status",
+                "metrics_found":"Metric candidates", "created_at":"Enriched at",
+            })
+            st.dataframe(recent_sources.head(20), use_container_width=True, hide_index=True)
+            for _, source_row in recent_sources.head(10).iterrows():
+                if pd.notna(source_row["External URL"]) and str(source_row["External URL"]).strip():
+                    st.markdown(f"- [{source_row['Document / URL']}]({source_row['External URL']}) · {source_row['Status']} · {source_row['Metric candidates']} candidates")
 
-            with db() as conn:
-                if is_general_collection:
-                    metric_rows=pd.read_sql_query("SELECT * FROM enrichment_metrics ORDER BY id DESC",conn)
-                    run_rows=pd.read_sql_query("SELECT * FROM enrichment_runs ORDER BY created_at DESC",conn)
-                else:
-                    metric_rows=pd.read_sql_query("SELECT * FROM enrichment_metrics WHERE company=? ORDER BY id DESC",conn,params=(company,))
-                    run_rows=pd.read_sql_query("SELECT * FROM enrichment_runs WHERE company=? ORDER BY created_at DESC",conn,params=(company,))
-            st.divider()
-            st.subheader("Recent enrichment sources")
-            st.caption("This history shows which uploaded documents and external URLs have been used for this collection." if is_general_collection else "This history shows which uploaded documents and external URLs have been used for this company.")
-            if run_rows.empty:
-                st.info("No sources have been enriched yet.")
-            else:
-                recent_sources = run_rows[["source_type","source_name","source_url","status","metrics_found","created_at"]].copy()
-                recent_sources = recent_sources.rename(columns={
-                    "source_type":"Source type", "source_name":"Document / URL",
-                    "source_url":"External URL", "status":"Status",
-                    "metrics_found":"Metric candidates", "created_at":"Enriched at",
-                })
-                st.dataframe(recent_sources.head(20), use_container_width=True, hide_index=True)
-                for _, source_row in recent_sources.head(10).iterrows():
-                    if pd.notna(source_row["External URL"]) and str(source_row["External URL"]).strip():
-                        st.markdown(f"- [{source_row['Document / URL']}]({source_row['External URL']}) · {source_row['Status']} · {source_row['Metric candidates']} candidates")
-
-            st.divider()
-            st.subheader("Enriched financial candidates")
-            if metric_rows.empty:
-                st.info("No enrichment records yet. Run internal enrichment or add a matching public URL.")
-            else:
-                show_cols=["metric","reported_value","normalized_value","normalized_unit","reporting_period","classification","source_name","confidence"]
-                st.dataframe(metric_rows[show_cols],use_container_width=True,hide_index=True)
-                with st.expander("Evidence and source traceability"):
-                    selected_metric=st.selectbox("Inspect extracted candidate",metric_rows.index,key="evidence_metric",format_func=lambda i:f"{metric_rows.loc[i,'metric']} · {metric_rows.loc[i,'source_name']}")
-                    evidence_row=metric_rows.loc[selected_metric]
-                    st.write(f"**Evidence:** {evidence_row['evidence']}")
-                    if evidence_row.get("source_url"): st.markdown(f"[Open source URL]({evidence_row['source_url']})")
-            with st.expander("Enrichment run history"):
-                st.dataframe(run_rows[["run_id","source_type","source_name","status","metrics_found","created_at"]],use_container_width=True,hide_index=True)
+        st.divider()
+        st.subheader("Enriched financial candidates")
+        if metric_rows.empty:
+            st.info("No enrichment records yet. Run internal enrichment or add a matching public URL.")
+        else:
+            show_cols=["metric","reported_value","normalized_value","normalized_unit","reporting_period","classification","source_name","confidence"]
+            st.dataframe(metric_rows[show_cols],use_container_width=True,hide_index=True)
+            with st.expander("Evidence and source traceability"):
+                selected_metric=st.selectbox("Inspect extracted candidate",metric_rows.index,key="evidence_metric",format_func=lambda i:f"{metric_rows.loc[i,'metric']} · {metric_rows.loc[i,'source_name']}")
+                evidence_row=metric_rows.loc[selected_metric]
+                st.write(f"**Evidence:** {evidence_row['evidence']}")
+                if evidence_row.get("source_url"): st.markdown(f"[Open source URL]({evidence_row['source_url']})")
+        with st.expander("Enrichment run history"):
+            st.dataframe(run_rows[["run_id","source_type","source_name","status","metrics_found","created_at"]],use_container_width=True,hide_index=True)
 
 elif page == "Company Comparison":
     st.header("Company document quality comparison")
