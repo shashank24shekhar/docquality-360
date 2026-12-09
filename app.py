@@ -351,35 +351,6 @@ def process_file(upload, company, batch_id, ticker=""):
     message = f"Quality score: {result['score']}/100"
     return {"outcome": result["bucket"], "message": message, **result}
 
-def migrate_legacy_general_collection():
-    """Remove legacy General Collection labels where filename identifies a tracked company."""
-    compact_aliases = {
-        "Sun Pharma": ["sunpharma", "sunpharmaceutical", "sunpharmaceuticalindustries"],
-        "Divi's Laboratories": ["divislaboratories", "divis"],
-        "Laurus Labs": ["lauruslabs", "lauruslaboratories"],
-        "Syngene International": ["syngeneinternational", "syngene"],
-        "Sai Life Sciences": ["sailifesciences", "sailifesc", "sailife"],
-    }
-    with db() as conn:
-        rows = conn.execute(
-            "SELECT id, filename FROM documents WHERE lower(company)='general collection'"
-        ).fetchall()
-        for row in rows:
-            compact_name = re.sub(r"[^a-z0-9]", "", Path(row["filename"]).stem.lower())
-            matches = [
-                company_name for company_name, aliases in compact_aliases.items()
-                if any(alias in compact_name for alias in aliases)
-            ]
-            if len(matches) == 1:
-                conn.execute("UPDATE documents SET company=? WHERE id=?", (matches[0], row["id"]))
-            else:
-                conn.execute("UPDATE documents SET company=? WHERE id=?", ("Needs company assignment", row["id"]))
-        conn.execute(
-            """UPDATE batches SET company='Legacy batch — review'
-               WHERE lower(company)='general collection'"""
-        )
-
-
 def load_docs():
     with db() as conn:
         return pd.read_sql_query("SELECT * FROM documents ORDER BY id DESC", conn)
@@ -390,7 +361,6 @@ def load_batches():
         return pd.read_sql_query("SELECT * FROM batches ORDER BY created_at DESC", conn)
 
 
-migrate_legacy_general_collection()
 
 def make_batch(files, company, batch_name, ticker=""):
     batch_id = "B-" + datetime.now().strftime("%y%m%d-%H%M%S")
@@ -416,7 +386,8 @@ st.sidebar.title("📊 DocQuality 360")
 st.sidebar.caption("Document Quality & Intelligence Observability")
 page = st.sidebar.radio(
     "Workspace",
-    ["Upload Documents", "Quality Dashboard", "Company Comparison", "Document Explorer"],
+    ["Overview", "Upload Documents", "Extraction Analytics", "Metadata & Enrichment",
+     "Validation & Exceptions", "Company Comparison", "Document Explorer"],
 )
 st.sidebar.divider()
 st.sidebar.caption("POC · Rule-based baseline scoring")
@@ -426,7 +397,77 @@ st.caption("Measure the quality and readiness of document collections.")
 
 df = load_docs()
 
-if page == "Upload Documents":
+if page == "Overview":
+    st.header("Document intelligence observability")
+    st.write(
+        "A single workspace to assess the quality, completeness and readiness of company "
+        "documents — from original PDF intake through extraction, enrichment and validation."
+    )
+
+    with st.expander("Platform architecture · from PDF to quality-assessed data", expanded=True):
+        st.caption("A staged processing model. The current POC implements baseline PDF text extraction and heuristic checks; later stages are the target architecture.")
+        stages = st.columns(4)
+        stage_data = [
+            ("01 · Original PDF", "Source document", "PDF intake, file identity, duplicate detection and secure storage."),
+            ("02 · V1 Extraction", "Content extraction", "Text and page extraction, text density, table signals, scan detection and OCR routing."),
+            ("03 · V2 Enrichment", "Context & entities", "Company/entity resolution, reporting period, document type and financial field candidates."),
+            ("04 · V3 Validation", "Normalize & validate", "Standardized fields, consistency rules, exceptions, provenance and retrieval readiness."),
+        ]
+        for col, item in zip(stages, stage_data):
+            with col:
+                st.markdown("**" + item[0] + "**")
+                st.markdown("#### " + item[1])
+                st.caption(item[2])
+        st.info("Output: quality-assessed, traceable documents ready for downstream search and retrieval. The architecture describes intended stages; it does not imply that every capability is implemented today.")
+
+    st.divider()
+    st.subheader("Collection health")
+    total_docs = len(df)
+    unique_companies = int(df["company"].dropna().nunique()) if total_docs and "company" in df else 0
+    avg_score = round(pd.to_numeric(df["quality_score"], errors="coerce").mean(), 1) if total_docs and "quality_score" in df else 0
+    poor_count = int((df["quality_bucket"] == "Poor").sum()) if total_docs and "quality_bucket" in df else 0
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Documents processed", f"{total_docs:,}")
+    k2.metric("Companies represented", f"{unique_companies:,}")
+    k3.metric("Average document score", f"{avg_score}/100" if total_docs else "—")
+    k4.metric("Needs attention", f"{poor_count:,}", help="Documents currently in the Poor quality bucket under heuristic baseline rules.")
+
+    if total_docs:
+        left, right = st.columns(2)
+        with left:
+            st.markdown("**Quality distribution**")
+            if "quality_bucket" in df:
+                bucket_order = ["Good", "Average", "Poor"]
+                bucket_counts = df["quality_bucket"].value_counts().reindex(bucket_order, fill_value=0).rename_axis("Quality").reset_index(name="Documents")
+                st.plotly_chart(px.bar(bucket_counts, x="Quality", y="Documents", color="Quality", category_orders={"Quality": bucket_order}), use_container_width=True)
+        with right:
+            st.markdown("**Average quality dimensions**")
+            dim_cols = ["readability_score", "completeness_score", "metadata_score", "traceability_score"]
+            if all(c in df.columns for c in dim_cols):
+                dim_df = pd.DataFrame({
+                    "Dimension": ["Readability", "Completeness", "Metadata", "Traceability"],
+                    "Average score": [pd.to_numeric(df[c], errors="coerce").mean() for c in dim_cols],
+                })
+                st.plotly_chart(px.bar(dim_df, x="Dimension", y="Average score", range_y=[0,100]), use_container_width=True)
+
+        st.subheader("Company collection coverage")
+        if "company" in df.columns:
+            company_summary = df.groupby("company", dropna=False).agg(
+                documents=("id", "count"),
+                average_score=("quality_score", "mean")
+            ).reset_index()
+            company_summary["average_score"] = company_summary["average_score"].round(1)
+            st.dataframe(company_summary.sort_values("documents", ascending=False), use_container_width=True, hide_index=True)
+
+        st.subheader("Recent documents")
+        recent_cols = [c for c in ["filename", "company", "doc_type", "period", "quality_score", "quality_bucket", "processed_at"] if c in df.columns]
+        st.dataframe(df[recent_cols].head(8), use_container_width=True, hide_index=True)
+    else:
+        st.info("No documents have been processed yet. Start by uploading a company-specific PDF batch.")
+
+    st.caption("Scoring note: current scores are transparent rule-based proxies based on extracted text and metadata cues. They are not measured OCR accuracy, factual correctness or a labelled ground-truth quality assessment.")
+
+elif page == "Upload Documents":
     st.header("Build a document collection")
     st.write("Select a company and upload its PDFs. Every upload is grouped into a company-specific batch so you can compare document quality across companies and reporting periods.")
 
