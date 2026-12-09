@@ -1511,21 +1511,38 @@ elif page == "Company Snapshot":
             rejected = snapshot[status == "Rejected"].copy()
 
             st.subheader("Financial highlights")
+            st.caption("Latest available values are shown even while pending review. Pending values are provisional and must not be treated as verified.")
             highlight_names = ["Revenue", "EBITDA", "EBITDA margin", "Profit after tax (PAT)", "EPS"]
             highlight_cols = st.columns(5)
             for col, metric_name in zip(highlight_cols, highlight_names):
-                subset = reviewed[reviewed["metric"] == metric_name]
+                subset = snapshot[snapshot["metric"].apply(canonical_financial_metric) == metric_name].copy()
                 with col:
                     st.markdown(f"**{metric_name}**")
                     if subset.empty:
                         st.markdown("—")
-                        st.caption("Not yet reviewed")
+                        st.caption("No candidate found")
                     else:
-                        record = subset.iloc[0]
-                        value = record["normalized_value"]
-                        unit = record["normalized_unit"] or record["currency"] or ""
-                        st.markdown(f"**{value:g} {unit}**" if pd.notna(value) else f"**{record['reported_value']}**")
-                        st.caption(record["reporting_period"])
+                        subset["_period_key"] = subset["reporting_period"].apply(_snapshot_period_key)
+                        if snapshot_period != "All periods":
+                            requested_key = _snapshot_period_key(snapshot_period)
+                            if requested_key is not None:
+                                subset = subset[subset["_period_key"] == requested_key]
+                        subset = subset.sort_values(["created_at", "id"], ascending=[False, False])
+                        record = subset.iloc[0] if not subset.empty else None
+                        if record is None:
+                            st.markdown("—")
+                            st.caption("No candidate for selected period")
+                        else:
+                            value = pd.to_numeric(pd.Series([record.get("normalized_value")]), errors="coerce").iloc[0]
+                            unit = str(record.get("normalized_unit") or "").strip()
+                            if unit.lower() in ("", "reported unit", "none", "nan"):
+                                unit = str(record.get("currency") or "").strip()
+                            if pd.notna(value):
+                                st.markdown(f"**{value:,.4g} {unit}**".rstrip())
+                            else:
+                                st.markdown(f"**{record.get('reported_value') or '—'}**")
+                            status_label = str(record.get("review_status") or "Pending review")
+                            st.caption(f"{record.get('reporting_period') or 'Period unknown'} · {status_label}")
 
             st.subheader("Financial performance")
             if reviewed.empty:
@@ -1549,11 +1566,31 @@ elif page == "Company Snapshot":
             review_rows["Review status"] = review_rows["review_status"].fillna("Pending review")
             review_rows["Confidence score"] = review_rows.apply(metric_confidence_score, axis=1).astype(int).astype(str) + "/100"
             review_rows["Financial metric"] = review_rows["metric"]
-            review_rows["Available value"] = review_rows.apply(lambda r: (f"{r['normalized_value']:g} {r['normalized_unit']}" if pd.notna(r["normalized_value"]) and str(r["normalized_unit"] or "").lower() not in ("", "reported unit", "none", "nan") else str(r["reported_value"])), axis=1)
+            review_rows["Original reported value"] = review_rows["reported_value"].fillna("").astype(str)
+            review_rows["Normalised value"] = review_rows.apply(
+                lambda r: f"{float(r['normalized_value']):,.4g}" if pd.notna(pd.to_numeric(r["normalized_value"], errors="coerce")) else "",
+                axis=1
+            )
+            review_rows["Unit / scale"] = review_rows.apply(
+                lambda r: str(r.get("normalized_unit") or r.get("currency") or "Not identified"),
+                axis=1
+            )
+            review_rows["Available value"] = review_rows.apply(
+                lambda r: (f"{r['Normalised value']} {r['Unit / scale']}" if r["Normalised value"] else r["Original reported value"]),
+                axis=1
+            )
+            review_rows["Validation flag"] = review_rows.apply(
+                lambda r: "Check: value resembles a year" if (
+                    pd.notna(pd.to_numeric(r.get("normalized_value"), errors="coerce"))
+                    and 1900 <= float(r["normalized_value"]) <= 2100
+                    and canonical_financial_metric(r["metric"]) in ("Revenue", "EBITDA", "Profit after tax (PAT)", "Operating cash flow", "Net debt")
+                ) else ("Unit missing — verify source" if str(r.get("normalized_unit") or "").lower() in ("", "reported unit", "none", "nan") else ""),
+                axis=1
+            )
             review_rows["Reporting period"] = review_rows["reporting_period"].apply(lambda v: "" if pd.isna(v) or str(v).strip().lower() in ("", "not detected") else str(v))
             review_rows["Source"] = review_rows["source_name"]
             review_rows["Source type"] = review_rows["source_type"].apply(lambda v: "External URL · unverified" if v == "User URL" else "Uploaded document")
-            st.dataframe(review_rows[["Financial metric","Available value","Reporting period","Source","Source type","Confidence score","Review status"]], use_container_width=True, hide_index=True)
+            st.dataframe(review_rows[["Financial metric","Original reported value","Normalised value","Unit / scale","Validation flag","Reporting period","Source","Source type","Confidence score","Review status"]], use_container_width=True, hide_index=True)
             st.caption("Confidence measures evidence completeness, not the probability that a value is correct. External URL content remains unverified until checked.")
             pending_ids = pending["id"].astype(int).tolist()
             if pending_ids:
