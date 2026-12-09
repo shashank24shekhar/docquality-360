@@ -557,7 +557,7 @@ FINANCIAL_URL_HINTS = (
 
 def _number_and_unit(text, start, end):
     snippet = text[start:min(len(text), end+180)]
-    match = re.search(r"(?P<currency>₹|rs\.?|inr|usd|\$)?\s*(?P<number>\(?-?\d[\d,]*(?:\.\d+)?\)?)\s*(?P<unit>crores?|cr\.?|lakhs?|lacs?|millions?|mn|billions?|bn|thousands?)?", snippet, re.I)
+    match = re.search(r"(?P<currency>₹|rs\.?|inr|usd|\$)?\s*(?P<number>\(?-?\d[\d,]*(?:\.\d+)?\)?)\s*(?P<unit>%|crores?|cr\.?|lakhs?|lacs?|millions?|mn|billions?|bn|thousands?)?", snippet, re.I)
     if not match:
         return None
     raw_num = match.group("number").replace(",", "")
@@ -1160,7 +1160,7 @@ elif page == "Enrichment Centre":
                     selected_metric=st.selectbox("Inspect extracted candidate",metric_rows.index,key="evidence_metric",format_func=lambda i:f"{metric_rows.loc[i,'metric']} · {metric_rows.loc[i,'source_name']}")
                     evidence_row=metric_rows.loc[selected_metric]
                     st.write(f"**Evidence:** {evidence_row['evidence']}")
-                    if evidence_row.get("source_url"): st.link_button("Open source URL",evidence_row["source_url"])
+                    if evidence_row.get("source_url"): st.markdown(f"[Open source URL]({evidence_row['source_url']})")
             with st.expander("Enrichment run history"):
                 st.dataframe(run_rows[["run_id","source_type","source_name","status","metrics_found","created_at"]],use_container_width=True,hide_index=True)
 
