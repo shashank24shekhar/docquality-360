@@ -431,6 +431,7 @@ def deep_search_financial_documents(documents):
                     findings.append({
                         "Company": str(doc.get("company") or ""),
                         "Document": str(doc.get("filename") or ""),
+                        "Source document ID": int(doc.get("id", 0) or 0),
                         "Document period": str(doc.get("period") or "Not detected"),
                         "Inferred period": inferred_period or "Not detected",
                         "Metric candidate": metric,
@@ -443,6 +444,58 @@ def deep_search_financial_documents(documents):
         return pd.DataFrame(columns=["Company","Document","Document period","Inferred period","Metric candidate","Value candidate","Page","Evidence"])
     result = pd.DataFrame(findings).drop_duplicates(subset=["Document","Metric candidate","Page","Evidence"])
     return result
+
+
+def save_deep_search_candidates(findings):
+    """Persist deep-search findings as unreviewed metric candidates for all workspace views."""
+    if findings is None or findings.empty:
+        return 0
+    run_id = "DS-" + datetime.now().strftime("%y%m%d-%H%M%S-%f")
+    created_at = datetime.now().isoformat(timespec="seconds")
+    saved = 0
+    with db() as conn:
+        companies = sorted(findings["Company"].dropna().astype(str).unique().tolist())
+        company_label = ", ".join(companies)[:200]
+        conn.execute(
+            """INSERT INTO enrichment_runs
+               (run_id, company, source_type, source_name, source_url, status, message, metrics_found, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (run_id, company_label, "PDF Deep Search", "Deep Search", None, "Completed",
+             "Deep-search findings saved as pending-review candidates.", 0, created_at),
+        )
+        for _, row in findings.iterrows():
+            raw_value = str(row.get("Value candidate") or "")
+            number = re.search(r"-?\d[\d,]*(?:\.\d+)?", raw_value)
+            if not number:
+                continue
+            normalized_value = float(number.group(0).replace(",", ""))
+            unit_match = re.search(r"(crore|cr\.?|lakh|million|billion|%)", raw_value, re.I)
+            unit = unit_match.group(1).lower() if unit_match else ""
+            period = str(row.get("Inferred period") or row.get("Document period") or "Not detected")
+            source_doc_id = int(row.get("Source document ID", 0) or 0) or None
+            evidence = f"Page {row.get('Page')}: {row.get('Evidence', '')}"
+            duplicate = conn.execute(
+                """SELECT id FROM enrichment_metrics
+                   WHERE company=? AND metric=? AND reporting_period=? AND source_document_id=?
+                     AND source_type='PDF Deep Search' AND evidence=? LIMIT 1""",
+                (str(row.get("Company") or ""), str(row.get("Metric candidate") or ""), period, source_doc_id, evidence),
+            ).fetchone()
+            if duplicate:
+                continue
+            conn.execute(
+                """INSERT INTO enrichment_metrics
+                   (run_id, company, metric, reported_value, normalized_value, normalized_unit,
+                    currency, reporting_period, classification, source_type, source_name,
+                    source_url, source_document_id, evidence, confidence, created_at, review_status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (run_id, str(row.get("Company") or ""), str(row.get("Metric candidate") or ""),
+                 raw_value, normalized_value, unit, "INR" if re.search(r"(₹|Rs\.?|INR)", raw_value, re.I) else None,
+                 period, "Financial metric candidate", "PDF Deep Search", str(row.get("Document") or ""),
+                 None, source_doc_id, evidence, "Medium", created_at, "Pending review"),
+            )
+            saved += 1
+        conn.execute("UPDATE enrichment_runs SET metrics_found=? WHERE run_id=?", (saved, run_id))
+    return saved
 
 def detect_type(text):
     low = text.lower()
@@ -1621,7 +1674,13 @@ elif page == "Extraction Analytics":
                     st.session_state["deep_search_results"] = deep_search_financial_documents(view)
                     st.session_state["deep_search_batch"] = chosen_batch
                     st.session_state["deep_search_company"] = chosen_company
+                    saved_count = save_deep_search_candidates(st.session_state["deep_search_results"])
+                    st.session_state["deep_search_saved_count"] = saved_count
+                    st.session_state["deep_search_refresh_notice"] = True
+                st.rerun()
             deep_results = st.session_state.get("deep_search_results")
+            if st.session_state.pop("deep_search_refresh_notice", False):
+                st.success(f"Workspace refreshed. {st.session_state.get('deep_search_saved_count', 0)} new metric candidates saved for review. Company Snapshot, enrichment coverage and performance views will now use the updated records.")
             if isinstance(deep_results, pd.DataFrame):
                 if not deep_results.empty:
                     st.success(f"Found {len(deep_results)} potential financial data points. These are candidates, not validated facts.")
