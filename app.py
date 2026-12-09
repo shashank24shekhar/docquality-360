@@ -873,21 +873,17 @@ FINANCIAL_URL_HINTS = (
 )
 
 def _number_and_unit(text, start, end):
-    """Extract a nearby number and resolve units from its row/table heading.
-
-    Currency and scale are inferred only from an explicit nearby declaration.
-    A scale without currency is retained as a scale, never silently converted.
-    """
+    """Extract a value and resolve units from explicit nearby row/table declarations."""
     source = text or ""
-    context_start = max(0, start - 1200)
+    context_start = max(0, start - 1600)
     context_end = min(len(source), end + 500)
     context = source[context_start:context_end]
     snippet = source[start:min(len(source), end + 260)]
 
     number_match = re.search(
-        r"(?P<currency>₹|rs\\.?|inr|usd|\\$)?\\s*"
-        r"(?P<number>\\(?-?\\d[\\d,]*(?:\\.\\d+)?\\)?)\\s*"
-        r"(?P<unit>%|crores?|cr\\.?|lakhs?|lacs?|millions?|mn|billions?|bn|thousands?|thousand)?",
+        r"(?P<currency>₹|rs\.?|inr|usd|\$)?\s*"
+        r"(?P<number>\(?-?\d[\d,]*(?:\.\d+)?\)?)\s*"
+        r"(?P<unit>%|crores?|cr\.?|lakhs?|lacs?|millions?|mn|billions?|bn|thousands?)?",
         snippet, re.I
     )
     if not number_match:
@@ -907,31 +903,27 @@ def _number_and_unit(text, start, end):
     currency = ("INR" if currency_token in ("₹", "rs", "rs.", "inr")
                 else "USD" if currency_token in ("$", "usd") else None)
 
-    scale_pattern = r"(crores?|cr\\.?|lakhs?|lacs?|millions?|mn|billions?|bn|thousands?)"
+    # Recognise common report headings: "₹ in crore", "Rs. crore",
+    # "Amounts in INR million", "Figures in USD mn", and "in lakhs".
+    scale_pattern = r"crores?|cr\.?|lakhs?|lacs?|millions?|mn|billions?|bn|thousands?"
     declaration_patterns = [
-        rf"(?:amounts?|figures?|values?)\\s*(?:are\\s*)?in\\s*(?P<currency>₹|rs\\.?|inr|usd|\\$)\\s*(?:\\(?\\s*in\\s*)?(?P<scale>{scale_pattern})",
-        rf"(?P<currency>₹|rs\\.?|inr|usd|\\$)\\s*\\(?\\s*in\\s*(?P<scale>{scale_pattern})",
-        rf"(?P<currency>₹|rs\\.?|inr|usd|\\$)\\s*(?P<scale>{scale_pattern})",
-        rf"\\b(?P<scale>{scale_pattern})\\s*(?:of\\s*)?(?:₹|rs\\.?|inr|usd|\\$)",
+        rf"(?:amounts?|figures?|values?)\s*(?:are\s*)?in\s*(?P<currency>₹|rs\.?|inr|usd|\$)\s*(?:\(?\s*in\s*)?(?P<scale>{scale_pattern})",
+        rf"(?P<currency>₹|rs\.?|inr|usd|\$)\s*\(?\s*in\s*(?P<scale>{scale_pattern})",
+        rf"(?P<currency>₹|rs\.?|inr|usd|\$)\s*(?P<scale>{scale_pattern})",
+        rf"\bin\s+(?P<currency>₹|rs\.?|inr|usd|\$)\s*(?P<scale>{scale_pattern})",
     ]
     declarations = []
     for pattern in declaration_patterns:
         declarations.extend(re.finditer(pattern, context, re.I))
 
     pairs = set()
-    for m in declarations:
-        groups = m.groupdict()
-        cur = (groups.get("currency") or "").lower()
-        if not cur and re.search(r"(?:₹|rs\\.?|inr)", m.group(0), re.I):
-            cur = "inr"
-        elif not cur and re.search(r"(?:\\$|usd)", m.group(0), re.I):
-            cur = "usd"
-        scale = (groups.get("scale") or "").lower().rstrip(".")
+    for match in declarations:
+        cur = (match.groupdict().get("currency") or "").lower()
+        scale = (match.groupdict().get("scale") or "").lower().rstrip(".")
         if scale:
-            pairs.add(("INR" if cur in ("₹", "rs", "rs.", "inr") else
-                       "USD" if cur in ("$", "usd") else None, scale))
+            pairs.add(("INR" if cur in ("₹", "rs", "rs.", "inr")
+                       else "USD" if cur in ("$", "usd") else None, scale))
 
-    # A nearby explicit declaration is usable only when it is unambiguous.
     declared_currency, declared_scale = (next(iter(pairs)) if len(pairs) == 1 else (None, None))
     if not unit_token and declared_scale:
         unit_token = declared_scale
