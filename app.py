@@ -696,7 +696,7 @@ def load_batches():
 
 
 
-def make_batch(files, company, batch_name, ticker=""):
+def make_batch(files, company, batch_name, ticker="", progress_callback=None):
     batch_id = "B-" + datetime.now().strftime("%y%m%d-%H%M%S")
     with db() as conn:
         conn.execute(
@@ -704,8 +704,12 @@ def make_batch(files, company, batch_name, ticker=""):
             (batch_id, batch_name, company, datetime.now().isoformat(timespec="seconds"), 0),
         )
     outcomes = []
-    for file in files:
-        outcomes.append((file.name, process_file(file, company, batch_id, ticker)))
+    total = len(files)
+    for index, file in enumerate(files, start=1):
+        result = process_file(file, company, batch_id, ticker)
+        outcomes.append((file.name, result))
+        if progress_callback:
+            progress_callback(index, total, file.name, result)
     with db() as conn:
         count = conn.execute("SELECT COUNT(*) FROM documents WHERE batch_id=?", (batch_id,)).fetchone()[0]
         conn.execute("UPDATE batches SET document_count=? WHERE batch_id=?", (count, batch_id))
@@ -1164,10 +1168,44 @@ elif page == "Enrichment Centre":
                     key="enrichment_additional_batch",
                 )
                 if st.button("Add documents to this company", key="enrichment_add_documents", disabled=not additional_files):
-                    batch_id, outcomes = make_batch(additional_files, company, additional_batch_name or f"{company} enrichment additions")
-                    added = sum(1 for _, result in outcomes if result.get("outcome") not in ("Error", "Duplicate", "Company mismatch"))
-                    st.success(f"Upload batch {batch_id} processed. {added} document(s) added or reviewed. The collection is refreshing.")
+                    progress_bar = st.progress(0, text="Starting document processing…")
+                    current_file = st.empty()
+
+                    def update_enrichment_upload_progress(index, total, filename, result):
+                        progress_bar.progress(index / max(total, 1), text=f"Processed {index} of {total} documents")
+                        current_file.caption(f"Latest: {filename} · {result.get('outcome', 'Unknown')}")
+
+                    batch_id, outcomes = make_batch(
+                        additional_files,
+                        company,
+                        additional_batch_name or f"{company} enrichment additions",
+                        progress_callback=update_enrichment_upload_progress,
+                    )
+                    added = sum(1 for _, result in outcomes if result.get("outcome") in ("Good", "Average", "Poor"))
+                    st.session_state["enrichment_upload_result"] = {
+                        "batch_id": batch_id,
+                        "outcomes": outcomes,
+                        "added": added,
+                        "total": len(outcomes),
+                    }
                     st.rerun()
+
+            upload_result = st.session_state.pop("enrichment_upload_result", None)
+            if upload_result:
+                st.success(
+                    f"Batch {upload_result['batch_id']} processed: "
+                    f"{upload_result['added']} of {upload_result['total']} PDF(s) added to {company}."
+                )
+                for filename, result in upload_result["outcomes"]:
+                    outcome = result.get("outcome", "Error")
+                    message = result.get("message", "No processing details were returned.")
+                    if outcome == "Good":
+                        st.success(f"{filename}: {message}")
+                    elif outcome in ("Average", "Poor", "Duplicate", "Needs review", "Company mismatch"):
+                        st.warning(f"{filename}: {message}")
+                    else:
+                        st.error(f"{filename}: {message}")
+                st.info("The company collection has been refreshed. Newly added documents are now available in the internal enrichment workflow.")
 
             if st.button("Enrich uploaded reports", type="primary", disabled=selected_docs.empty):
                 total_candidates=0
