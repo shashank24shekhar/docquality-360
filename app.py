@@ -722,9 +722,13 @@ workspace_pages = [
     "Overview", "Upload Documents", "Extraction Analytics", "Metadata & Enrichment",
     "Enrichment Centre", "Validation & Exceptions", "Company Comparison", "Document Explorer",
 ]
-navigation_target = st.session_state.pop("workspace_navigation_target", "Overview")
-workspace_index = workspace_pages.index(navigation_target) if navigation_target in workspace_pages else 0
-page = st.sidebar.radio("Workspace", workspace_pages, index=workspace_index)
+# Keep the selected workspace page in session state across every widget rerun.
+if "workspace_page" not in st.session_state:
+    st.session_state["workspace_page"] = "Overview"
+navigation_target = st.session_state.pop("workspace_navigation_target", None)
+if navigation_target in workspace_pages:
+    st.session_state["workspace_page"] = navigation_target
+page = st.sidebar.radio("Workspace", workspace_pages, key="workspace_page")
 st.sidebar.divider()
 st.sidebar.caption("POC · Rule-based baseline scoring")
 
