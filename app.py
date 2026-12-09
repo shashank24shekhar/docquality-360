@@ -1177,15 +1177,15 @@ elif page == "Company Snapshot":
         snapshot = snapshot_all if snapshot_period == "All periods" else snapshot_all[snapshot_all["reporting_period"] == snapshot_period]
         docs_view = company_docs if snapshot_period == "All periods" else company_docs[company_docs["period"].astype(str) == snapshot_period]
 
-            def _snapshot_period_key(value):
-                match = re.search(r"FY\s*(\d{2,4})\s*[- ]?\s*Q([1-4])|Q([1-4])\s*[- ]?\s*FY\s*(\d{2,4})", str(value), re.I)
-                if not match:
-                    return None
-                if match.group(1):
-                    fy, quarter = int(match.group(1)), int(match.group(2))
-                else:
-                    quarter, fy = int(match.group(3)), int(match.group(4))
-                return (fy if fy >= 100 else 2000 + fy, quarter)
+        def _snapshot_period_key(value):
+            match = re.search(r"FY\s*(\d{2,4})\s*[- ]?\s*Q([1-4])|Q([1-4])\s*[- ]?\s*FY\s*(\d{2,4})", str(value), re.I)
+            if not match:
+                return None
+            if match.group(1):
+                fy, quarter = int(match.group(1)), int(match.group(2))
+            else:
+                quarter, fy = int(match.group(3)), int(match.group(4))
+            return (fy if fy >= 100 else 2000 + fy, quarter)
 
         preliminary_score = None
         st.subheader("Initial Financial Health Score")
