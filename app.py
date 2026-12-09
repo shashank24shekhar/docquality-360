@@ -916,13 +916,28 @@ def _number_and_unit(text, start, end):
     for pattern in declaration_patterns:
         declarations.extend(re.finditer(pattern, context, re.I))
 
-    pairs = set()
-    for match in declarations:
-        cur = (match.groupdict().get("currency") or "").lower()
-        scale = (match.groupdict().get("scale") or "").lower().rstrip(".")
-        if scale:
-            pairs.add(("INR" if cur in ("₹", "rs", "rs.", "inr")
-                       else "USD" if cur in ("$", "usd") else None, scale))
+    def declaration_pairs(matches):
+        found = set()
+        for match in matches:
+            cur = (match.groupdict().get("currency") or "").lower()
+            scale = (match.groupdict().get("scale") or "").lower().rstrip(".")
+            if scale:
+                normalized_currency = (
+                    "INR" if cur in ("₹", "rs", "rs.", "inr")
+                    else "USD" if cur in ("$", "usd") else None
+                )
+                found.add((normalized_currency, scale))
+        return found
+
+    # Table headings are often extracted well before the metric row (or on a
+    # separate page). Use a document-wide declaration only when it is unique;
+    # never guess USD/INR or choose between conflicting scales.
+    pairs = declaration_pairs(declarations)
+    if not pairs:
+        document_declarations = []
+        for pattern in declaration_patterns:
+            document_declarations.extend(re.finditer(pattern, source, re.I))
+        pairs = declaration_pairs(document_declarations)
 
     declared_currency, declared_scale = (next(iter(pairs)) if len(pairs) == 1 else (None, None))
     if not unit_token and declared_scale:
