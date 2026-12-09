@@ -352,15 +352,6 @@ def init_db():
             )
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_enrichment_content_hash ON enrichment_metrics(content_hash)")
-        conn.execute("UPDATE enrichment_metrics SET review_status=? WHERE id=?", (old_status, keep_id))
-            conn.execute("""INSERT OR IGNORE INTO enrichment_metric_sources(
-                metric_id,source_identifier,source_type,source_name,source_url,
-                source_document_id,evidence,created_at
-            ) VALUES(?,?,?,?,?,?,?,?)""",
-            (keep_id,source_id,old["source_type"],old["source_name"],old["source_url"],
-             old["source_document_id"],old["evidence"],old["created_at"]))
-            if int(old["id"]) != keep_id:
-                conn.execute("DELETE FROM enrichment_metrics WHERE id=?", (int(old["id"]),))
         conn.execute("CREATE INDEX IF NOT EXISTS idx_enrichment_content_hash ON enrichment_metrics(content_hash)")
         conn.execute("UPDATE enrichment_metrics SET review_status='Pending review' WHERE review_status IS NULL OR review_status=''")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_enrichment_company ON enrichment_metrics(company)")
