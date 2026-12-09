@@ -1015,8 +1015,12 @@ elif page == "Company Snapshot":
             if snapshot_period != "All periods":
                 st.info("A single-period view cannot establish growth trends. Select All periods to enable trend-based assessment.")
             else:
-                by_metric = {name: group.sort_values("created_at").dropna(subset=["normalized_value"]) for name, group in snapshot_all.groupby("metric")}
-                signals = []
+                by_metric = {}
+                for metric_name, metric_group in snapshot_all.groupby("metric"):
+                    usable = metric_group.dropna(subset=["normalized_value"]).copy()
+                    # Collapse duplicate source claims within a reporting period to the latest stored observation.
+                    usable = usable.sort_values("created_at").drop_duplicates(subset=["reporting_period"], keep="last")
+                    by_metric[metric_name] = usable.sort_values("reporting_period")
                 def _trend_points(metric_names, positive=True):
                     groups = [by_metric[m] for m in metric_names if m in by_metric and not by_metric[m].empty]
                     if not groups:
@@ -1024,13 +1028,13 @@ elif page == "Company Snapshot":
                     scores = []
                     for group in groups:
                         vals = pd.to_numeric(group["normalized_value"], errors="coerce").dropna().tolist()
-                        if not vals:
+                        if len(vals) < 2 or vals[-2] == 0:
                             continue
-                        if len(vals) >= 2 and vals[-2] != 0:
-                            change = (vals[-1] - vals[-2]) / abs(vals[-2])
-                            scores.append(100 if (change > 0 if positive else change < 0) else 0 if abs(change) > 0.05 else 50)
+                        change = (vals[-1] - vals[-2]) / abs(vals[-2])
+                        if positive:
+                            scores.append(100 if change > 0.05 else 0 if change < -0.05 else 50)
                         else:
-                            scores.append(50)
+                            scores.append(100 if change < -0.05 else 0 if change > 0.05 else 50)
                     return sum(scores)/len(scores) if scores else None
                 revenue_score = _trend_points(["Revenue"])
                 profitability_score = _trend_points(["EBITDA","Profit after tax (PAT)","EBITDA margin","PAT margin","Gross margin"])
