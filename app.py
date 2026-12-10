@@ -2092,7 +2092,46 @@ elif module == "Validate":
             visible["validation_flags"].str.contains("Needs validation|Not enriched|Unmapped|FX rate|scale not explicit|currency not identified", case=False, regex=True)
             | visible["confidence"].fillna("Low").str.lower().eq("low")
         )
-        st.metric("Facts requiring validation", int(review_needed.sum()))
+        needs_text = visible["validation_flags"].fillna("").astype(str)
+        unmapped_count = int(needs_text.str.contains("Unmapped", case=False, regex=False).sum())
+        not_enriched_count = int(needs_text.str.contains("Not enriched", case=False, regex=False).sum())
+        low_confidence_count = int(visible["confidence"].fillna("Low").str.lower().eq("low").sum())
+
+        st.subheader("Data quality overview")
+        q1, q2, q3, q4 = st.columns(4)
+        q1.metric("Facts reviewed", f"{len(visible):,}")
+        q2.metric("Facts requiring validation", f"{int(review_needed.sum()):,}")
+        q3.metric("Unmapped metrics", f"{unmapped_count:,}")
+        q4.metric("Low-confidence facts", f"{low_confidence_count:,}")
+
+        quality_left, quality_right = st.columns([1, 2])
+        with quality_left:
+            st.markdown("**Processing coverage**")
+            enriched_count = int((~needs_text.str.contains("Not enriched", case=False, regex=False)).sum())
+            coverage_pct = (enriched_count / len(visible) * 100) if len(visible) else 0
+            st.metric("Enrichment coverage", f"{coverage_pct:.1f}%")
+            st.progress(min(max(coverage_pct / 100, 0.0), 1.0))
+            st.caption(f"{enriched_count:,} of {len(visible):,} facts have an enrichment record.")
+        with quality_right:
+            st.markdown("**Exception categories**")
+            category_rows = [
+                {"Category": "Unmapped metric", "Facts": unmapped_count},
+                {"Category": "Not enriched", "Facts": not_enriched_count},
+                {"Category": "Low confidence", "Facts": low_confidence_count},
+                {"Category": "Other validation flags", "Facts": int(needs_text.str.contains("Needs validation|FX rate|scale not explicit|currency not identified", case=False, regex=True).sum())},
+            ]
+            category_df = pd.DataFrame(category_rows)
+            category_df = category_df[category_df["Facts"] > 0]
+            if not category_df.empty:
+                category_fig = px.bar(category_df, x="Facts", y="Category", orientation="h",
+                                      text="Facts", title="Validation workload",
+                                      labels={"Facts": "Number of facts"})
+                category_fig.update_layout(showlegend=False, yaxis={"categoryorder": "total ascending"})
+                st.plotly_chart(category_fig, use_container_width=True)
+            else:
+                st.success("No validation exceptions detected for this selection.")
+
+        st.subheader("Fact-level review")
         columns = ["company", "filename", "document_period", "business_segment", "extracted_metric", "canonical_metric",
                    "reported_value", "unit", "currency", "normalized_value", "normalized_unit",
                    "inr_value", "mapping_status", "validation_flags", "confidence", "page_number"]
