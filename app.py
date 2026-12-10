@@ -143,6 +143,60 @@ def init_db():
         }.items():
             if column not in fact_columns:
                 conn.execute(f"ALTER TABLE financial_facts ADD COLUMN {column} {column_type}")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS canonical_metric_dictionary (
+                canonical_metric TEXT PRIMARY KEY,
+                category TEXT NOT NULL,
+                description TEXT,
+                aliases_json TEXT NOT NULL DEFAULT '[]'
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS enriched_financial_facts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                raw_fact_id INTEGER NOT NULL UNIQUE,
+                canonical_metric TEXT NOT NULL,
+                mapping_status TEXT NOT NULL DEFAULT 'Suggested',
+                mapping_method TEXT NOT NULL DEFAULT 'Manual',
+                approved_at TEXT,
+                created_at TEXT,
+                FOREIGN KEY(raw_fact_id) REFERENCES financial_facts(id) ON DELETE CASCADE,
+                FOREIGN KEY(canonical_metric) REFERENCES canonical_metric_dictionary(canonical_metric)
+            )
+        """)
+        canonical_seed = [
+            ("Revenue", "Income Statement", "Revenue from ordinary business operations.", ["revenue from operations", "total revenue", "revenue", "turnover", "sales"]),
+            ("Other Operating Revenue", "Income Statement", "Operating revenue other than core customer-contract revenue.", ["other operating revenues"]),
+            ("Total Income", "Income Statement", "Total income including other income; distinct from revenue.", ["total income"]),
+            ("Other Income", "Income Statement", "Non-operating and other income.", ["other income"]),
+            ("EBITDA", "Income Statement", "Earnings before interest, tax, depreciation and amortisation.", ["ebitda", "operating earnings"]),
+            ("Profit Before Tax", "Income Statement", "Profit before income tax.", ["profit before tax", "profit/(loss) before tax"]),
+            ("Profit After Tax", "Income Statement", "Profit after tax attributable to the relevant reporting scope.", ["profit after tax", "net profit after tax", "profit for the period", "profit for the year"]),
+            ("EPS", "Per Share", "Earnings per share; preserve basic/diluted distinction in source facts.", ["earnings per share", "basic eps", "diluted eps", "earnings per equity share"]),
+            ("Finance Costs", "Income Statement", "Borrowing and finance-related costs.", ["finance costs"]),
+            ("Depreciation & Amortisation", "Income Statement", "Depreciation and amortisation expense.", ["depreciation and amortisation", "depreciation amortisation"]),
+            ("Total Assets", "Balance Sheet", "Total assets.", ["total assets"]),
+            ("Current Assets", "Balance Sheet", "Current assets.", ["current assets"]),
+            ("Total Equity", "Balance Sheet", "Total equity.", ["total equity"]),
+            ("Total Liabilities", "Balance Sheet", "Total liabilities.", ["total liabilities"]),
+            ("Current Liabilities", "Balance Sheet", "Current liabilities.", ["current liabilities"]),
+            ("Borrowings", "Balance Sheet", "Borrowings; current and non-current components should remain separately identifiable.", ["borrowings", "total debt"]),
+            ("Current Borrowings", "Balance Sheet", "Current borrowings.", ["current borrowings"]),
+            ("Non-current Borrowings", "Balance Sheet", "Non-current borrowings.", ["non current borrowings", "noncurrent borrowings"]),
+            ("Cash & Cash Equivalents", "Balance Sheet", "Cash and cash equivalents.", ["cash and cash equivalents", "cash equivalents"]),
+            ("Operating Cash Flow", "Cash Flow", "Net cash generated from operating activities.", ["operating cash flow", "cash flow from operating activities", "net cash generated from operating activities"]),
+            ("Cash Generated from Operations", "Cash Flow", "Cash generated from operations before working capital/tax distinctions.", ["cash generated from operations"]),
+            ("Capital Expenditure", "Cash Flow", "Capital expenditure / purchase of property, plant and equipment.", ["capital expenditure", "capex", "payments for purchase of property plant and equipment"]),
+            ("R&D Expenditure", "Income Statement", "Research and development expenditure.", ["research and development expenditure", "r&d expenditure", "research spend"]),
+            ("EBITDA Margin", "Ratio", "EBITDA as a percentage of revenue.", ["ebitda margin"]),
+            ("PAT Margin", "Ratio", "Profit after tax as a percentage of revenue.", ["pat margin", "net profit margin"]),
+            ("Gross Margin", "Ratio", "Gross profit as a percentage of revenue.", ["gross margin", "gross profit margin"])
+        ]
+        for metric_name, category, description, aliases in canonical_seed:
+            conn.execute(
+                "INSERT OR IGNORE INTO canonical_metric_dictionary (canonical_metric, category, description, aliases_json) VALUES (?,?,?,?)",
+                (metric_name, category, description, json.dumps(aliases))
+            )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_company ON documents(company)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_facts_company_period ON financial_facts(company, reporting_period)")
 
@@ -1357,6 +1411,112 @@ if module == "Upload & Extract":
             st.dataframe(fact_df, use_container_width=True, hide_index=True)
         else:
             st.info("No financial fact candidates stored for this document.")
+
+
+elif module == "Financial Data Enrichment":
+    st.header("Financial Data Enrichment")
+    st.caption("Map extracted financial labels to a governed canonical metric dictionary. Raw extracted facts are never overwritten.")
+
+    docs = load_documents()
+    if docs.empty:
+        st.info("No extracted documents are available yet. Upload and commit a financial document first.")
+    else:
+        doc_options = docs["id"].tolist()
+        selected_doc_id = st.selectbox(
+            "Select document",
+            doc_options,
+            format_func=lambda value: f"#{value} · {docs.loc[docs.id == value, 'filename'].iloc[0]} · {docs.loc[docs.id == value, 'company'].iloc[0]} · {docs.loc[docs.id == value, 'reporting_period'].iloc[0]}"
+        )
+        selected_doc = docs[docs["id"] == selected_doc_id].iloc[0]
+        with db() as conn:
+            raw_facts = pd.read_sql_query("""
+                SELECT f.id, f.metric AS extracted_metric, f.reported_value, f.numeric_value,
+                       f.unit, f.currency, f.reporting_period, f.statement_scope,
+                       f.statement_type, f.page_number, f.confidence,
+                       e.canonical_metric, e.mapping_status, e.mapping_method
+                FROM financial_facts f
+                LEFT JOIN enriched_financial_facts e ON e.raw_fact_id = f.id
+                WHERE f.document_id = ?
+                ORDER BY f.id
+            """, conn, params=(int(selected_doc_id),))
+            dictionary_rows = conn.execute(
+                "SELECT canonical_metric, aliases_json FROM canonical_metric_dictionary ORDER BY category, canonical_metric"
+            ).fetchall()
+        metric_options = [row["canonical_metric"] for row in dictionary_rows]
+        alias_lookup = {}
+        for row in dictionary_rows:
+            for alias in json.loads(row["aliases_json"] or "[]"):
+                alias_lookup[normalized(alias)] = row["canonical_metric"]
+            alias_lookup[normalized(row["canonical_metric"])] = row["canonical_metric"]
+
+        if raw_facts.empty:
+            st.warning("This document has no extracted financial facts to map.")
+        else:
+            mapped_count = int(raw_facts["canonical_metric"].notna().sum())
+            total_count = len(raw_facts)
+            st.write(f"**{selected_doc['company']}** · {selected_doc['reporting_period']} · {total_count} extracted facts")
+            p1, p2, p3 = st.columns(3)
+            p1.metric("Extracted facts", total_count)
+            p2.metric("Mapped", mapped_count)
+            p3.metric("Awaiting mapping", total_count - mapped_count)
+
+            st.info("Suggestions are deterministic alias matches only. Similar-sounding but financially different metrics (for example Revenue and Total Income) are not merged.")
+            with st.form(f"metric_mapping_form_{selected_doc_id}"):
+                chosen_mappings = {}
+                for _, fact in raw_facts.iterrows():
+                    fact_id = int(fact["id"])
+                    raw_metric = str(fact["extracted_metric"] or "")
+                    suggested = fact["canonical_metric"] or alias_lookup.get(normalized(raw_metric))
+                    default_index = metric_options.index(suggested) + 1 if suggested in metric_options else 0
+                    label = f"Fact #{fact_id} · {raw_metric} · {fact['reporting_period']} · {fact['reported_value']} {fact['unit'] or ''} {fact['currency'] or ''}"
+                    choice = st.selectbox(
+                        label,
+                        ["— Unmapped —"] + metric_options,
+                        index=default_index,
+                        key=f"canonical_map_{selected_doc_id}_{fact_id}"
+                    )
+                    chosen_mappings[fact_id] = (choice, suggested, raw_metric)
+
+                approve_mappings = st.checkbox(
+                    "I have reviewed these mappings and approve the selected canonical metrics.",
+                    key=f"approve_metric_mappings_{selected_doc_id}"
+                )
+                save_mappings = st.form_submit_button("Save metric mappings", type="primary", disabled=not approve_mappings)
+
+            if save_mappings:
+                now = datetime.now().isoformat(timespec="seconds")
+                with db() as conn:
+                    for fact_id, (choice, suggested, raw_metric) in chosen_mappings.items():
+                        if choice == "— Unmapped —":
+                            conn.execute("DELETE FROM enriched_financial_facts WHERE raw_fact_id=?", (fact_id,))
+                            continue
+                        method = "Alias match" if suggested == choice and normalized(raw_metric) != normalized(choice) else "Manual review"
+                        conn.execute("""
+                            INSERT INTO enriched_financial_facts
+                                (raw_fact_id, canonical_metric, mapping_status, mapping_method, approved_at, created_at)
+                            VALUES (?, ?, 'Approved', ?, ?, ?)
+                            ON CONFLICT(raw_fact_id) DO UPDATE SET
+                                canonical_metric=excluded.canonical_metric,
+                                mapping_status='Approved',
+                                mapping_method=excluded.mapping_method,
+                                approved_at=excluded.approved_at
+                        """, (fact_id, choice, method, now, now))
+                    remaining = conn.execute("""
+                        SELECT COUNT(*) FROM financial_facts f
+                        LEFT JOIN enriched_financial_facts e ON e.raw_fact_id=f.id AND e.mapping_status='Approved'
+                        WHERE f.document_id=? AND e.id IS NULL
+                    """, (int(selected_doc_id),)).fetchone()[0]
+                    conn.execute(
+                        "UPDATE documents SET enrichment_status=? WHERE id=?",
+                        ("Enrichment in progress" if remaining < total_count else "Extracted", int(selected_doc_id))
+                    )
+                st.success("Metric mappings saved. Raw extracted facts were not changed.")
+                st.rerun()
+
+            st.subheader("Mapping review")
+            display = raw_facts[["id", "extracted_metric", "canonical_metric", "mapping_status", "mapping_method", "reported_value", "unit", "currency", "reporting_period", "statement_scope", "statement_type"]].copy()
+            st.dataframe(display, use_container_width=True, hide_index=True)
+            st.caption("A document remains Enrichment in progress after metric mapping. It will become Enriched only after unit normalisation, currency handling, validation and final approval are implemented.")
 
 
 elif module == "Financial Data Enrichment":
