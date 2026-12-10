@@ -695,7 +695,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
             date_pattern = re.compile(
                 r"\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
                 r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|"
-                r"Dec(?:ember)?)\\s+\\d{1,2},?\\s+20\\d{2}\\b", re.I
+                r"Dec(?:ember)?)\s+\d{1,2},?\s+20\d{2}\b", re.I
             )
             for date_match in date_pattern.finditer(joined):
                 matched_words = [w for start, end, w in spans
@@ -704,8 +704,8 @@ def extract_financial_facts(page_results, tables, reporting_period):
                     continue
                 date_text = date_match.group(0)
                 detected_period = period_from_header(date_text, None)
-                if re.search(r"\\bMar(?:ch)?\\s+31,?\\s+20\\d{2}\\b", date_text, re.I):
-                    year_match = re.search(r"20\\d{2}", date_text)
+                if re.search(r"\bMar(?:ch)?\s+31,?\s+20\d{2}\b", date_text, re.I):
+                    year_match = re.search(r"20\d{2}", date_text)
                     if year_match:
                         detected_period = f"FY{year_match.group(0)[-2:]}"
                 if detected_period:
@@ -718,7 +718,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
         cashflow_period = None
         if page_is_cashflow:
             cashflow_period = period_from_header(page_context, reporting_period)
-            if re.search(r"september\\s+30,?\\s+2026", page_context, re.I):
+            if re.search(r"september\s+30,?\s+2026", page_context, re.I):
                 cashflow_period = "H1 FY27"
 
         for visual_line in layout_lines:
@@ -730,7 +730,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
             raw_tokens = []
             for word in words:
                 token = clean_text(word.get("text", ""))
-                if re.fullmatch(r"\\(?-?\\d[\\d,]*(?:\\.\\d+)?\\)?", token):
+                if re.fullmatch(r"\(?-?\d[\d,]*(?:\.\d+)?\)?", token):
                     raw_tokens.append((float(word["x0"] + word["x1"]) / 2, token))
             # PDF text layout sometimes splits a thousands-group across adjacent words.
             value_words = []
@@ -738,8 +738,8 @@ def extract_financial_facts(page_results, tables, reporting_period):
             while index < len(raw_tokens):
                 x_center, token = raw_tokens[index]
                 if (index + 1 < len(raw_tokens)
-                        and re.fullmatch(r"\\d{1,3}", token)
-                        and re.fullmatch(r"\\d{3}(?:\\.\\d+)?", raw_tokens[index + 1][1])):
+                        and re.fullmatch(r"\d{1,3}", token)
+                        and re.fullmatch(r"\d{3}(?:\.\d+)?", raw_tokens[index + 1][1])):
                     next_center, next_token = raw_tokens[index + 1]
                     value_words.append(((x_center + next_center) / 2, token + next_token))
                     index += 2
