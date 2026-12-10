@@ -164,6 +164,14 @@ def init_db():
                 FOREIGN KEY(canonical_metric) REFERENCES canonical_metric_dictionary(canonical_metric)
             )
         """)
+        enriched_columns = {row["name"] for row in conn.execute("PRAGMA table_info(enriched_financial_facts)")}
+        for column, column_type in {
+            "normalized_value": "REAL", "normalized_unit": "TEXT", "source_currency": "TEXT",
+            "inr_value": "REAL", "fx_rate": "REAL", "fx_rate_date": "TEXT",
+            "fx_source": "TEXT", "validation_flags": "TEXT", "enriched_at": "TEXT"
+        }.items():
+            if column not in enriched_columns:
+                conn.execute(f"ALTER TABLE enriched_financial_facts ADD COLUMN {column} {column_type}")
         canonical_seed = [
             ("Revenue", "Income Statement", "Revenue from ordinary business operations.", ["revenue from operations", "total revenue", "revenue", "turnover", "sales"]),
             ("Other Operating Revenue", "Income Statement", "Operating revenue other than core customer-contract revenue.", ["other operating revenues"]),
@@ -1041,6 +1049,111 @@ def load_documents():
         return pd.read_sql_query("SELECT * FROM documents ORDER BY created_at DESC", conn)
 
 
+def build_metric_alias_lookup(conn):
+    lookup = {}
+    for row in conn.execute("SELECT canonical_metric, aliases_json FROM canonical_metric_dictionary"):
+        canonical = row["canonical_metric"]
+        lookup[normalized(canonical)] = canonical
+        for alias in json.loads(row["aliases_json"] or "[]"):
+            lookup[normalized(alias)] = canonical
+    return lookup
+
+
+def normalize_financial_value(value, unit, metric):
+    """Normalize monetary values to millions only when the source scale is explicit."""
+    if value is None or pd.isna(value):
+        return None, None, "Missing numeric value"
+    label = normalized(unit)
+    metric_label = normalized(metric)
+    if "margin" in metric_label or "%" in str(unit or "") or "percent" in label:
+        return float(value), "%", None
+    if metric_label == "eps" or "per share" in label:
+        return float(value), unit or "per share", None
+    if any(token in label for token in ["share", "units", "number"]):
+        return float(value), unit, None
+    if any(token in label for token in ["crore", "crores"]):
+        factor = 1.0
+    elif any(token in label for token in ["lakh", "lakhs"]):
+        factor = 0.01
+    elif "billion" in label:
+        factor = 1000.0
+    elif "million" in label:
+        factor = 1.0
+    elif "thousand" in label:
+        factor = 0.001
+    else:
+        return None, "Millions", "Monetary scale not explicit; needs validation"
+    return float(value) * factor, "Millions", None
+
+
+def enrich_company(company):
+    """Build the derived layer; source facts are never modified."""
+    now = datetime.now().isoformat(timespec="seconds")
+    processed = 0
+    issues = 0
+    with db() as conn:
+        alias_lookup = build_metric_alias_lookup(conn)
+        documents = conn.execute("SELECT id FROM documents WHERE company=?", (company,)).fetchall()
+        for document in documents:
+            doc_issues = 0
+            facts = conn.execute(
+                """SELECT id, metric, numeric_value, unit, currency
+                   FROM financial_facts WHERE document_id=? ORDER BY id""",
+                (document["id"],)
+            ).fetchall()
+            for fact in facts:
+                flags = []
+                canonical = alias_lookup.get(normalized(fact["metric"]))
+                if not canonical:
+                    flags.append("Unmapped metric")
+                    canonical = clean_text(fact["metric"]) or "Unmapped"
+                value, normalized_unit, unit_issue = normalize_financial_value(
+                    fact["numeric_value"], fact["unit"], fact["metric"]
+                )
+                if unit_issue:
+                    flags.append(unit_issue)
+                currency = clean_text(fact["currency"]).upper() or None
+                inr_value = None
+                if currency == "INR" and value is not None:
+                    inr_value = value
+                elif currency and currency != "INR":
+                    flags.append("Historical FX rate required; INR equivalent not calculated")
+                elif value is not None:
+                    flags.append("Source currency not identified")
+                status = "Needs validation" if flags else "Auto-mapped"
+                conn.execute(
+                    """INSERT INTO enriched_financial_facts
+                       (raw_fact_id, canonical_metric, mapping_status, mapping_method,
+                        normalized_value, normalized_unit, source_currency, inr_value,
+                        fx_rate, fx_rate_date, fx_source, validation_flags, enriched_at, created_at)
+                       VALUES (?, ?, ?, 'Deterministic alias', ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?)
+                       ON CONFLICT(raw_fact_id) DO UPDATE SET
+                         canonical_metric=excluded.canonical_metric,
+                         mapping_status=excluded.mapping_status,
+                         mapping_method=excluded.mapping_method,
+                         normalized_value=excluded.normalized_value,
+                         normalized_unit=excluded.normalized_unit,
+                         source_currency=excluded.source_currency,
+                         inr_value=excluded.inr_value,
+                         fx_rate=excluded.fx_rate,
+                         fx_rate_date=excluded.fx_rate_date,
+                         fx_source=excluded.fx_source,
+                         validation_flags=excluded.validation_flags,
+                         enriched_at=excluded.enriched_at""",
+                    (fact["id"], canonical, status, value, normalized_unit, currency,
+                     inr_value, json.dumps(flags), now, now)
+                )
+                processed += 1
+                if flags:
+                    issues += 1
+                    doc_issues += 1
+            conn.execute(
+                "UPDATE documents SET enrichment_status=? WHERE id=?",
+                ("Needs validation" if doc_issues else "Enriched", document["id"])
+            )
+    return processed, issues
+
+
 def company_health_status(metric, value):
     """Illustrative starter bands only; replace with sector-specific approved policy."""
     if pd.isna(value):
@@ -1239,7 +1352,10 @@ def trend_status(current, previous, higher_is_better=True):
 st.title("📊 DocQuality 360")
 st.caption("Document intelligence for reliable company financial information.")
 
-module = st.sidebar.radio("Workspace", ["Upload & Extract", "Company Snapshot", "Financial Data Enrichment", "Document Management"])
+module = st.sidebar.radio(
+    "Workspace", ["Home", "Upload & Extract", "Company Snapshot", "Enrich & Update", "Validate"],
+    key="workspace", index=0
+)
 st.sidebar.divider()
 st.sidebar.caption("Upload → Identify → Confirm → Extract → Snapshot")
 
@@ -1413,209 +1529,93 @@ if module == "Upload & Extract":
             st.info("No financial fact candidates stored for this document.")
 
 
-elif module == "Financial Data Enrichment":
-    st.header("Financial Data Enrichment")
-    st.caption("Map extracted financial labels to a governed canonical metric dictionary. Raw extracted facts are never overwritten.")
-
+elif module == "Home":
+    st.header("Company workspace")
+    st.caption("See every company, its latest reporting data and the next available action.")
     docs = load_documents()
     if docs.empty:
-        st.info("No extracted documents are available yet. Upload and commit a financial document first.")
+        st.info("No companies yet. Upload and extract the first financial document to get started.")
+        if st.button("Go to Upload & Extract", type="primary"):
+            st.session_state["workspace"] = "Upload & Extract"
+            st.rerun()
     else:
-        doc_options = docs["id"].tolist()
-        selected_doc_id = st.selectbox(
-            "Select document",
-            doc_options,
-            format_func=lambda value: f"#{value} · {docs.loc[docs.id == value, 'filename'].iloc[0]} · {docs.loc[docs.id == value, 'company'].iloc[0]} · {docs.loc[docs.id == value, 'reporting_period'].iloc[0]}"
-        )
-        selected_doc = docs[docs["id"] == selected_doc_id].iloc[0]
-        with db() as conn:
-            raw_facts = pd.read_sql_query("""
-                SELECT f.id, f.metric AS extracted_metric, f.reported_value, f.numeric_value,
-                       f.unit, f.currency, f.reporting_period, f.statement_scope,
-                       f.statement_type, f.page_number, f.confidence,
-                       e.canonical_metric, e.mapping_status, e.mapping_method
-                FROM financial_facts f
-                LEFT JOIN enriched_financial_facts e ON e.raw_fact_id = f.id
-                WHERE f.document_id = ?
-                ORDER BY f.id
-            """, conn, params=(int(selected_doc_id),))
-            dictionary_rows = conn.execute(
-                "SELECT canonical_metric, aliases_json FROM canonical_metric_dictionary ORDER BY category, canonical_metric"
-            ).fetchall()
-        metric_options = [row["canonical_metric"] for row in dictionary_rows]
-        alias_lookup = {}
-        for row in dictionary_rows:
-            for alias in json.loads(row["aliases_json"] or "[]"):
-                alias_lookup[normalized(alias)] = row["canonical_metric"]
-            alias_lookup[normalized(row["canonical_metric"])] = row["canonical_metric"]
-
-        if raw_facts.empty:
-            st.warning("This document has no extracted financial facts to map.")
-        else:
-            mapped_count = int(raw_facts["canonical_metric"].notna().sum())
-            total_count = len(raw_facts)
-            st.write(f"**{selected_doc['company']}** · {selected_doc['reporting_period']} · {total_count} extracted facts")
-            p1, p2, p3 = st.columns(3)
-            p1.metric("Extracted facts", total_count)
-            p2.metric("Mapped", mapped_count)
-            p3.metric("Awaiting mapping", total_count - mapped_count)
-
-            st.info("Suggestions are deterministic alias matches only. Similar-sounding but financially different metrics (for example Revenue and Total Income) are not merged.")
-            with st.form(f"metric_mapping_form_{selected_doc_id}"):
-                chosen_mappings = {}
-                for _, fact in raw_facts.iterrows():
-                    fact_id = int(fact["id"])
-                    raw_metric = str(fact["extracted_metric"] or "")
-                    suggested = fact["canonical_metric"] or alias_lookup.get(normalized(raw_metric))
-                    default_index = metric_options.index(suggested) + 1 if suggested in metric_options else 0
-                    label = f"Fact #{fact_id} · {raw_metric} · {fact['reporting_period']} · {fact['reported_value']} {fact['unit'] or ''} {fact['currency'] or ''}"
-                    choice = st.selectbox(
-                        label,
-                        ["— Unmapped —"] + metric_options,
-                        index=default_index,
-                        key=f"canonical_map_{selected_doc_id}_{fact_id}"
-                    )
-                    chosen_mappings[fact_id] = (choice, suggested, raw_metric)
-
-                approve_mappings = st.checkbox(
-                    "I have reviewed these mappings and approve the selected canonical metrics.",
-                    key=f"approve_metric_mappings_{selected_doc_id}"
-                )
-                save_mappings = st.form_submit_button("Save metric mappings", type="primary", disabled=not approve_mappings)
-
-            if save_mappings:
-                now = datetime.now().isoformat(timespec="seconds")
-                with db() as conn:
-                    for fact_id, (choice, suggested, raw_metric) in chosen_mappings.items():
-                        if choice == "— Unmapped —":
-                            conn.execute("DELETE FROM enriched_financial_facts WHERE raw_fact_id=?", (fact_id,))
-                            continue
-                        method = "Alias match" if suggested == choice and normalized(raw_metric) != normalized(choice) else "Manual review"
-                        conn.execute("""
-                            INSERT INTO enriched_financial_facts
-                                (raw_fact_id, canonical_metric, mapping_status, mapping_method, approved_at, created_at)
-                            VALUES (?, ?, 'Approved', ?, ?, ?)
-                            ON CONFLICT(raw_fact_id) DO UPDATE SET
-                                canonical_metric=excluded.canonical_metric,
-                                mapping_status='Approved',
-                                mapping_method=excluded.mapping_method,
-                                approved_at=excluded.approved_at
-                        """, (fact_id, choice, method, now, now))
-                    remaining = conn.execute("""
-                        SELECT COUNT(*) FROM financial_facts f
-                        LEFT JOIN enriched_financial_facts e ON e.raw_fact_id=f.id AND e.mapping_status='Approved'
-                        WHERE f.document_id=? AND e.id IS NULL
-                    """, (int(selected_doc_id),)).fetchone()[0]
-                    conn.execute(
-                        "UPDATE documents SET enrichment_status=? WHERE id=?",
-                        ("Enrichment in progress" if remaining < total_count else "Extracted", int(selected_doc_id))
-                    )
-                st.success("Metric mappings saved. Raw extracted facts were not changed.")
-                st.rerun()
-
-            st.subheader("Mapping review")
-            display = raw_facts[["id", "extracted_metric", "canonical_metric", "mapping_status", "mapping_method", "reported_value", "unit", "currency", "reporting_period", "statement_scope", "statement_type"]].copy()
-            st.dataframe(display, use_container_width=True, hide_index=True)
-            st.caption("A document remains Enrichment in progress after metric mapping. It will become Enriched only after unit normalisation, currency handling, validation and final approval are implemented.")
-
-
-elif module == "Financial Data Enrichment":
-    st.header("Financial Data Enrichment")
-    st.write("Prepare extracted financial facts for consistent, comparable analysis. Raw extracted facts remain unchanged; enrichment will create a separately reviewable layer.")
-
-    docs = load_documents()
-    if docs.empty:
-        st.info("No extracted documents are available yet. Upload and commit a financial document first.")
-    else:
-        if "enrichment_status" not in docs.columns:
-            docs["enrichment_status"] = "Extracted"
-        total = len(docs)
-        enriched = int((docs["enrichment_status"].fillna("Extracted") == "Enriched").sum())
-        extracted = total - enriched
-        m1, m2, m3 = st.columns(3)
-        m1.metric("Documents", total)
-        m2.metric("Extracted", extracted)
-        m3.metric("Enriched", enriched)
-
-        st.subheader("Documents awaiting enrichment")
-        pending = docs[docs["enrichment_status"].fillna("Extracted") != "Enriched"]
-        if pending.empty:
-            st.success("All committed documents are marked as enriched.")
-        else:
-            st.dataframe(pending[["id", "filename", "company", "reporting_period", "doc_type", "extraction_score", "enrichment_status"]], use_container_width=True, hide_index=True)
-
-        st.subheader("Enrichment workflow")
-        st.markdown("\n".join([
-            "1. **Metric mapping** — map reported labels to the canonical metric dictionary.",
-            "2. **Unit normalisation** — standardise monetary scale to millions while preserving the reported value and unit.",
-            "3. **Currency normalisation** — retain source currency and calculate historical INR equivalents.",
-            "4. **Validation** — flag period, scope, duplicate and financial consistency issues.",
-            "5. **Review & approval** — approve uncertain mappings and retain an audit trail.",
-        ]))
-        st.info("Enrichment processing and approval are not enabled yet. Documents remain **Extracted** until the enrichment workflow is implemented and approved.")
-
-    st.divider()
-    st.caption("Design principle: raw financial facts are immutable. Enriched facts will be stored separately with mapping, normalisation and review provenance.")
-
-
-elif module == "Document Management":
-    st.header("Document Management")
-    st.write("Review stored documents and remove individual uploads or clear the workspace when testing. Deletion removes the document record, its extracted financial facts and the stored PDF.")
-    docs = load_documents()
-    if docs.empty:
-        st.info("The repository is already empty.")
-    else:
-        cols = ["id", "filename", "company", "reporting_period", "doc_type", "extraction_score", "enrichment_status", "created_at"]
-        st.dataframe(docs[cols], use_container_width=True, hide_index=True)
-        selected_id = st.selectbox(
-            "Select a document to delete",
-            docs["id"].tolist(),
-            format_func=lambda x: f"#{x} · {docs.loc[docs.id == x, 'filename'].iloc[0]}"
-        )
-        selected = docs[docs["id"] == selected_id].iloc[0]
-        st.warning(f"Selected: {selected['filename']} — {selected['company']} · {selected['reporting_period']}")
-        confirm_one = st.checkbox("I understand this permanently deletes the selected document and its extracted facts.", key="confirm_delete_one")
-        if st.button("Delete selected document", type="secondary", disabled=not confirm_one):
-            with db() as conn:
-                row = conn.execute("SELECT stored_path FROM documents WHERE id=?", (int(selected_id),)).fetchone()
-                conn.execute("DELETE FROM financial_facts WHERE document_id=?", (int(selected_id),))
-                conn.execute("DELETE FROM documents WHERE id=?", (int(selected_id),))
-            if row and row["stored_path"]:
-                path = ROOT / row["stored_path"]
-                if path.exists():
-                    path.unlink()
-            st.success("Document and associated extracted facts deleted.")
+        summary_rows = []
+        for company_name, group in docs.groupby("company", dropna=True):
+            periods = sorted(group["reporting_period"].dropna().unique(), key=period_sort_key, reverse=True)
+            statuses = group["enrichment_status"].fillna("Extracted")
+            status = "Needs validation" if (statuses == "Needs validation").any() else (
+                "Enriched" if (statuses == "Enriched").all() else "Extracted"
+            )
+            summary_rows.append({
+                "Company": company_name,
+                "Latest reporting period": periods[0] if periods else "Not identified",
+                "Documents": len(group), "Status": status,
+                "Last updated": group["created_at"].dropna().max() if group["created_at"].notna().any() else "—"
+            })
+        summary = pd.DataFrame(summary_rows).sort_values("Company")
+        st.dataframe(summary, use_container_width=True, hide_index=True)
+        company_names = summary["Company"].tolist()
+        chosen_company = st.selectbox("Company actions", company_names, key="home_company")
+        c1, c2, c3 = st.columns(3)
+        if c1.button("View Company Snapshot", use_container_width=True):
+            st.session_state["snapshot_company"] = chosen_company
+            st.session_state["workspace"] = "Company Snapshot"
+            st.rerun()
+        if c2.button("Enrich & Update", type="primary", use_container_width=True):
+            st.session_state["enrich_company"] = chosen_company
+            st.session_state["workspace"] = "Enrich & Update"
+            st.rerun()
+        if c3.button("Upload document", use_container_width=True):
+            st.session_state["workspace"] = "Upload & Extract"
             st.rerun()
 
-        st.subheader("Bulk delete")
-        bulk_ids = st.multiselect(
-            "Select multiple documents",
-            docs["id"].tolist(),
-            format_func=lambda x: f"#{x} · {docs.loc[docs.id == x, 'filename'].iloc[0]}"
-        )
-        bulk_confirm = st.checkbox("I understand this permanently deletes all selected documents and their extracted facts.", key="confirm_bulk_delete")
-        if st.button("Delete selected documents", disabled=not (bulk_ids and bulk_confirm)):
-            with db() as conn:
-                placeholders = ",".join("?" for _ in bulk_ids)
-                params = tuple(int(x) for x in bulk_ids)
-                rows = conn.execute(f"SELECT stored_path FROM documents WHERE id IN ({placeholders})", params).fetchall()
-                conn.execute(f"DELETE FROM financial_facts WHERE document_id IN ({placeholders})", params)
-                conn.execute(f"DELETE FROM documents WHERE id IN ({placeholders})", params)
-            for row in rows:
-                if row["stored_path"]:
+    with st.expander("Document management · delete or reset test data"):
+        st.caption("Permanent deletion removes uploaded PDFs, extracted facts and enriched records.")
+        if not docs.empty:
+            selected_id = st.selectbox(
+                "Select a document to delete", docs["id"].tolist(),
+                format_func=lambda x: f"#{x} · {docs.loc[docs.id == x, 'filename'].iloc[0]}"
+            )
+            confirm_one = st.checkbox("Confirm permanent deletion of this document.", key="home_confirm_delete_one")
+            if st.button("Delete selected document", disabled=not confirm_one):
+                with db() as conn:
+                    row = conn.execute("SELECT stored_path FROM documents WHERE id=?", (int(selected_id),)).fetchone()
+                    conn.execute("DELETE FROM enriched_financial_facts WHERE raw_fact_id IN (SELECT id FROM financial_facts WHERE document_id=?)", (int(selected_id),))
+                    conn.execute("DELETE FROM financial_facts WHERE document_id=?", (int(selected_id),))
+                    conn.execute("DELETE FROM documents WHERE id=?", (int(selected_id),))
+                if row and row["stored_path"]:
                     path = ROOT / row["stored_path"]
                     if path.exists():
                         path.unlink()
-            st.success(f"Deleted {len(bulk_ids)} documents and their extracted facts.")
-            st.rerun()
+                st.success("Document and associated data deleted.")
+                st.rerun()
+            bulk_ids = st.multiselect(
+                "Or select multiple documents", docs["id"].tolist(),
+                format_func=lambda x: f"#{x} · {docs.loc[docs.id == x, 'filename'].iloc[0]}"
+            )
+            confirm_bulk = st.checkbox("Confirm permanent deletion of selected documents.", key="home_confirm_bulk_delete")
+            if st.button("Delete selected documents", disabled=not (bulk_ids and confirm_bulk)):
+                with db() as conn:
+                    placeholders = ",".join("?" for _ in bulk_ids)
+                    params = tuple(int(x) for x in bulk_ids)
+                    paths = conn.execute(f"SELECT stored_path FROM documents WHERE id IN ({placeholders})", params).fetchall()
+                    conn.execute(f"DELETE FROM enriched_financial_facts WHERE raw_fact_id IN (SELECT id FROM financial_facts WHERE document_id IN ({placeholders}))", params)
+                    conn.execute(f"DELETE FROM financial_facts WHERE document_id IN ({placeholders})", params)
+                    conn.execute(f"DELETE FROM documents WHERE id IN ({placeholders})", params)
+                for row in paths:
+                    if row["stored_path"]:
+                        path = ROOT / row["stored_path"]
+                        if path.exists():
+                            path.unlink()
+                st.success(f"Deleted {len(bulk_ids)} documents.")
+                st.rerun()
         st.divider()
-        st.subheader("Reset document repository")
-        st.caption("This permanently deletes every committed document, all extracted financial facts and stored uploaded PDFs. It does not delete application code.")
-        confirm_all = st.checkbox("I understand this permanently deletes ALL documents and extracted facts.", key="confirm_delete_all")
-        typed = st.text_input("Type DELETE ALL to confirm")
-        if st.button("Delete all documents", type="primary", disabled=not (confirm_all and typed == "DELETE ALL")):
+        confirm_all = st.checkbox("I understand this permanently deletes ALL documents and extracted data.", key="home_confirm_delete_all")
+        typed = st.text_input("Type DELETE ALL to reset the workspace")
+        if st.button("Reset document repository", type="primary", disabled=not (confirm_all and typed == "DELETE ALL")):
             with db() as conn:
                 paths = conn.execute("SELECT stored_path FROM documents").fetchall()
+                conn.execute("DELETE FROM enriched_financial_facts")
                 conn.execute("DELETE FROM financial_facts")
                 conn.execute("DELETE FROM documents")
             for row in paths:
@@ -1629,8 +1629,75 @@ elif module == "Document Management":
                 except OSError:
                     pass
             st.session_state.pop("scan_results", None)
-            st.success("Repository cleared. You can now start a fresh test.")
+            st.success("Workspace reset.")
             st.rerun()
+
+
+elif module == "Enrich & Update":
+    st.header("Enrich & Update Company Snapshot")
+    st.caption("One action maps reported metrics, normalises explicit units and flags exceptions. Extracted source facts remain unchanged.")
+    docs = load_documents()
+    companies = sorted(docs["company"].dropna().unique().tolist()) if not docs.empty else []
+    if not companies:
+        st.info("Upload and commit a document before enrichment.")
+    else:
+        default_company = st.session_state.get("enrich_company", companies[0])
+        if default_company not in companies:
+            default_company = companies[0]
+        company = st.selectbox("Company", companies, index=companies.index(default_company))
+        if st.button("Enrich & Update Company Snapshot", type="primary", use_container_width=True):
+            processed, issues = enrich_company(company)
+            st.success(f"Processed {processed} facts. {issues} fact(s) need validation.")
+            st.rerun()
+        company_docs = docs[docs["company"] == company]
+        st.subheader("Company document status")
+        st.dataframe(company_docs[["filename", "reporting_period", "extraction_score", "enrichment_status", "created_at"]],
+                     use_container_width=True, hide_index=True)
+        st.caption("Historical FX is never guessed. Non-INR values and unclear source units remain flagged until reliable period-specific data is available.")
+
+
+elif module == "Validate":
+    st.header("Validate · read-only")
+    st.caption("Compare extracted facts with their enriched representation, inspect evidence and identify exceptions. Nothing on this page changes stored data.")
+    with db() as conn:
+        review = pd.read_sql_query(
+            """SELECT d.company, d.filename, d.reporting_period AS document_period,
+                      f.id AS fact_id, f.metric AS extracted_metric, f.reported_value,
+                      f.numeric_value AS extracted_numeric_value, f.unit, f.currency,
+                      f.reporting_period, f.statement_scope, f.statement_type,
+                      f.page_number, f.evidence, f.confidence,
+                      e.canonical_metric, e.normalized_value, e.normalized_unit,
+                      e.source_currency, e.inr_value, e.mapping_status,
+                      e.validation_flags, e.enriched_at
+               FROM financial_facts f
+               JOIN documents d ON d.id=f.document_id
+               LEFT JOIN enriched_financial_facts e ON e.raw_fact_id=f.id
+               ORDER BY d.company, d.created_at DESC, f.id""",
+            conn
+        )
+    if review.empty:
+        st.info("No extracted facts are available to validate yet.")
+    else:
+        review["validation_flags"] = review["validation_flags"].apply(
+            lambda value: ", ".join(json.loads(value or "[]")) if value else ("Not enriched" if pd.isna(value) else "No flags")
+        )
+        company_filter = st.selectbox("Company", ["All companies"] + sorted(review["company"].dropna().unique().tolist()))
+        visible = review if company_filter == "All companies" else review[review["company"] == company_filter]
+        st.metric("Facts requiring validation", int(visible["validation_flags"].str.contains("Needs validation|Not enriched|Unmapped|FX rate|scale not explicit|currency not identified", case=False, regex=True).sum()))
+        columns = ["company", "filename", "document_period", "extracted_metric", "canonical_metric",
+                   "reported_value", "unit", "currency", "normalized_value", "normalized_unit",
+                   "inr_value", "mapping_status", "validation_flags", "confidence", "page_number"]
+        st.dataframe(visible[columns], use_container_width=True, hide_index=True)
+        selected_fact = st.selectbox(
+            "Inspect source evidence", visible["fact_id"].tolist(),
+            format_func=lambda fact_id: f"Fact #{fact_id} · {visible.loc[visible.fact_id == fact_id, 'extracted_metric'].iloc[0]}"
+        )
+        evidence_row = visible[visible["fact_id"] == selected_fact].iloc[0]
+        st.write("**Original evidence:**", evidence_row["evidence"])
+        st.write("**Source page:**", evidence_row["page_number"])
+        st.write("**Extracted value:**", evidence_row["reported_value"], evidence_row["unit"], evidence_row["currency"])
+
+
 
 else:
     st.header("Company Financial Snapshot")
@@ -1966,4 +2033,4 @@ else:
 
 
 st.sidebar.divider()
-st.sidebar.caption("DocQuality 360 · Upload & Extract + Company Snapshot")
+st.sidebar.caption("DocQuality 360 · Extract → Enrich → Validate")
