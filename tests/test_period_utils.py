@@ -1,0 +1,35 @@
+import unittest
+
+from period_utils import period_from_header
+
+
+class IndianFinancialYearPeriodTests(unittest.TestCase):
+    def test_quarter_end_dates(self):
+        cases = {
+            "Three months ended June 30, 2026": "Q1 FY27",
+            "Three months ended September 30, 2026": "Q2 FY27",
+            "Three months ended December 31, 2026": "Q3 FY27",
+            "Three months ended March 31, 2027": "Q4 FY27",
+            "Three months ended September 30, 2025": "Q2 FY26",
+        }
+        for header, expected in cases.items():
+            with self.subTest(header=header):
+                self.assertEqual(period_from_header(header), expected)
+
+    def test_same_date_different_duration(self):
+        self.assertEqual(period_from_header("Three months ended September 30, 2026"), "Q2 FY27")
+        self.assertEqual(period_from_header("Six months ended September 30, 2026"), "H1 FY27")
+        self.assertEqual(period_from_header("Nine months ended December 31, 2026"), "9M FY27")
+        self.assertEqual(period_from_header("Year ended March 31, 2026"), "FY26")
+
+    def test_day_first_dates(self):
+        self.assertEqual(period_from_header("Three months ended 30 September 2026"), "Q2 FY27")
+        self.assertEqual(period_from_header("Six months ended 30 September 2026"), "H1 FY27")
+
+    def test_fallback_and_old_comparatives(self):
+        self.assertEqual(period_from_header("Comparative quarter", "Q2 FY27"), "Q2 FY27")
+        self.assertEqual(period_from_header("Three months ended September 30, 2025", "Q2 FY27"), "Q2 FY26")
+
+
+if __name__ == "__main__":
+    unittest.main()
