@@ -975,14 +975,21 @@ def fact_value(frame, metric, period):
         ranked = rows[rows["evidence_rank"] == best_rank].copy()
     else:
         ranked = rows.copy()
-    # Prefer approved/pending candidates at the same evidence rank, but allow
-    # one unique Needs-review candidate provisionally instead of hiding it.
-    usable = ranked[ranked["review_status"] != "Needs review"]
-    candidate_rows = usable if not usable.empty else ranked
-    candidates = pd.to_numeric(candidate_rows["numeric_value"], errors="coerce").dropna().unique()
-    if len(candidates) != 1:
+    # Snapshot v1 is intentionally coverage-first: use the strongest
+    # extracted candidate even when it is flagged for review or conflicts
+    # with another candidate. Enrichment/audit will later reconcile versions.
+    ranked["confidence_rank"] = ranked["confidence"].map(
+        {"High": 3, "Medium": 2, "Low": 1}).fillna(0)
+    ranked["review_rank"] = ranked["review_status"].map(
+        {"Approved": 3, "Pending review": 2, "Needs review": 1}).fillna(0)
+    ranked["numeric_value"] = pd.to_numeric(ranked["numeric_value"], errors="coerce")
+    ranked = ranked.dropna(subset=["numeric_value"])
+    if ranked.empty:
         return None
-    return float(candidates[0])
+    ranked = ranked.sort_values(
+        ["evidence_rank", "confidence_rank", "review_rank"],
+        ascending=[False, False, False], kind="stable")
+    return float(ranked.iloc[0]["numeric_value"])
 
 
 def company_financial_model(facts):
@@ -1416,9 +1423,11 @@ else:
                 if value is None or pd.isna(value):
                     return "Not available"
                 unit_text = "" if unit is None or pd.isna(unit) else str(unit).strip()
-                if unit_text.lower() in {"", "nan", "none"}:
+                unit_key = unit_text.lower().replace(".", "")
+                if unit_key in {"", "nan", "none", "null"}:
                     unit_text = "Crores"
-                suffix = " Cr" if unit_text.lower() in {"crore", "crores", "cr"} else f" {unit_text}"
+                    unit_key = "crores"
+                suffix = " Cr" if unit_key in {"crore", "crores", "cr"} else f" {unit_text}"
                 currency_text = "₹" if currency is None or pd.isna(currency) or str(currency).strip().lower() in {"", "nan", "none", "inr"} else str(currency).strip()
                 return f"{currency_text}{float(value):,.2f}{suffix}"
 
@@ -1426,7 +1435,7 @@ else:
                 st.metric(label, value if value is not None else "Not available",
                           delta=delta, help=help_text)
 
-            # Derive units/currency from the latest reviewed source fact for each metric.
+            # Derive units/currency from the strongest extracted source fact for each metric.
             def metric_unit(metric):
                 rows = facts[(facts["metric"] == metric) &
                              (facts["reporting_period"].apply(canonical_reporting_period) == latest_period)].copy()
@@ -1441,11 +1450,12 @@ else:
                         return 3 if "year to date" in ev or "six months ended" in ev else 1
                     return 3 if "year ended" in ev else 1
                 rows["__rank"] = rows.apply(unit_rank, axis=1)
-                rows = rows.sort_values("__rank", ascending=False)
+                rows["confidence_rank"] = rows["confidence"].map({"High": 3, "Medium": 2, "Low": 1}).fillna(0)
+                rows = rows.sort_values(["__rank", "confidence_rank"], ascending=[False, False], kind="stable")
                 units = rows["unit"].dropna().astype(str).str.strip()
                 currencies = rows["currency"].dropna().astype(str).str.strip()
-                unit = next((u for u in units if u and u.lower() not in {"nan", "none"}), "Crores")
-                currency = next((v for v in currencies if v and v.lower() not in {"nan", "none"}), "INR")
+                unit = next((u for u in units if u and u.lower() not in {"nan", "none", "null"}), "Crores")
+                currency = next((v for v in currencies if v and v.lower() not in {"nan", "none", "null"}), "INR")
                 return unit, ("₹" if currency == "INR" else currency)
 
             rev_unit, rev_currency = metric_unit("Revenue")
