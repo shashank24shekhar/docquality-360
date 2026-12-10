@@ -523,9 +523,14 @@ def extract_financial_facts(page_results, tables, reporting_period):
 
     def classify_statement_context(context):
         text = normalized(context)
-        if "standalone" in text and "consolidated" not in text:
+        # A PDF page may contain a standalone table followed by notes that
+        # mention consolidated results (or vice versa). The first statement
+        # heading on the page is the local context for the table.
+        standalone_pos = text.find("standalone")
+        consolidated_pos = text.find("consolidated")
+        if standalone_pos >= 0 and (consolidated_pos < 0 or standalone_pos < consolidated_pos):
             scope = "Standalone"
-        elif "consolidated" in text:
+        elif consolidated_pos >= 0:
             scope = "Consolidated"
         else:
             scope = "Unknown"
