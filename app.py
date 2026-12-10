@@ -795,8 +795,6 @@ def extract_financial_facts(page_results, tables, reporting_period):
             # Layout fallback must only accept a financial row label at the
             # beginning of a visual line. Substring matching turns auditor
             # narrative such as "... total revenue of Rs..." into fake facts.
-            if page_statement == "Other":
-                continue
             lower_line = line_text.lower()
             if re.search(r"\b(as at|year[- ]to[- ]date|respectively|included in|reflects|whose|subsidiaries|auditors|for the quarter)\b", lower_line):
                 continue
