@@ -842,12 +842,13 @@ def extract_financial_facts(page_results, tables, reporting_period):
         }.get(unit_token.lower()) if unit_token else None
         page_currency = "INR" if page_unit or re.search(r"\b(inr|rupees|rs\.?)\b|₹", page_context, re.I) else None
         page_scope, page_statement = classify_statement_context(page_context)
-        page_intro = normalized("\n".join((page_data.get("text") or "").splitlines()[:8]))
-        if "base business" in page_intro or "base revenue" in page_intro:
+        # Segment headings can sit above a table or in a page banner.
+        page_intro = normalized("\n".join((page_data.get("text") or "").splitlines()[:24]))
+        if re.search(r"\b(base business|base revenue)\b", page_intro):
             page_segment = "Base Business"
-        elif "ibuprofen business" in page_intro or "ibuprofen revenue" in page_intro:
+        elif re.search(r"\b(ibuprofen business|ibuprofen revenue)\b", page_intro):
             page_segment = "Ibuprofen"
-        elif "overall performance" in page_intro or "overall revenue" in page_intro:
+        elif re.search(r"\b(overall performance|overall revenue|overall business)\b", page_intro):
             page_segment = "Overall"
         else:
             page_segment = "Unknown"
@@ -1952,7 +1953,7 @@ elif module == "Validate":
             """SELECT d.company, d.filename, d.reporting_period AS document_period,
                       f.id AS fact_id, f.metric AS extracted_metric, f.reported_value,
                       f.numeric_value AS extracted_numeric_value, f.unit, f.currency,
-                      f.reporting_period, f.statement_scope, f.statement_type,
+                      f.reporting_period, f.statement_scope, f.statement_type, f.business_segment,
                       f.page_number, f.evidence, f.confidence,
                       e.canonical_metric, e.normalized_value, e.normalized_unit,
                       e.source_currency, e.inr_value, e.mapping_status,
@@ -1975,8 +1976,13 @@ elif module == "Validate":
         review["validation_flags"] = review["validation_flags"].apply(display_validation_flags)
         company_filter = st.selectbox("Company", ["All companies"] + sorted(review["company"].dropna().unique().tolist()))
         visible = review if company_filter == "All companies" else review[review["company"] == company_filter]
-        st.metric("Facts requiring validation", int(visible["validation_flags"].str.contains("Needs validation|Not enriched|Unmapped|FX rate|scale not explicit|currency not identified", case=False, regex=True).sum()))
-        columns = ["company", "filename", "document_period", "extracted_metric", "canonical_metric",
+        review_needed = (
+            visible["validation_flags"].str.contains("Needs validation|Not enriched|Unmapped|FX rate|scale not explicit|currency not identified", case=False, regex=True)
+            | visible["confidence"].fillna("Low").str.lower().eq("low")
+            | visible["review_status"].fillna("").str.lower().eq("needs review")
+        )
+        st.metric("Facts requiring validation", int(review_needed.sum()))
+        columns = ["company", "filename", "document_period", "business_segment", "extracted_metric", "canonical_metric",
                    "reported_value", "unit", "currency", "normalized_value", "normalized_unit",
                    "inr_value", "mapping_status", "validation_flags", "confidence", "page_number"]
         st.dataframe(visible[columns], use_container_width=True, hide_index=True)
@@ -2031,8 +2037,24 @@ else:
             st.info("No financial facts have been extracted for this company yet.")
         else:
             facts["created_at"] = facts["document_created_at"].fillna(facts["created_at"])
-            # Scope is resolved internally when duplicate candidates exist;
-            # users navigate the snapshot by reporting period instead.
+            # Never combine figures across business segments. Default to Overall
+            # when identified; otherwise show one segment or unclassified facts only.
+            segment_labels = facts.get("business_segment", pd.Series("Unknown", index=facts.index)).fillna("Unknown")
+            segment_values = sorted(segment_labels.unique().tolist())
+            segment_order = ["Overall", "Base Business", "Ibuprofen", "Unknown"]
+            available_segments = [name for name in segment_order if name in segment_values]
+            available_segments += [name for name in segment_values if name not in segment_order]
+            default_segment = "Overall" if "Overall" in available_segments else (available_segments[0] if available_segments else "Unknown")
+            selected_segment = st.selectbox(
+                "Business segment", available_segments,
+                index=available_segments.index(default_segment),
+                format_func=lambda value: "Unclassified / not identified" if value == "Unknown" else value
+            )
+            facts = facts[segment_labels == selected_segment].copy()
+            if selected_segment == "Unknown":
+                st.warning("Business segment is not identified in the source facts. These values must not be treated as consolidated company results.")
+            else:
+                st.caption(f"Figures below are restricted to the **{selected_segment}** segment. Ratios use only values from this segment and reporting period.")
 
             model, periods = company_financial_model(facts)
             # Default to the latest quarter with usable headline data, but let
