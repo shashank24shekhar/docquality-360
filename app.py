@@ -1598,14 +1598,17 @@ else:
                                   title=f"{selected_metric} · quarterly trend",
                                   category_orders={"Period": quarterly_axis})
                     fig.update_xaxes(categoryorder="array", categoryarray=quarterly_axis)
-                    fig.update_traces(connectgaps=False)
+                    # Bridge across missing quarters so the available observations
+                    # form a readable trend line. Missing periods remain null (no
+                    # interpolation) and are explicitly called out below.
+                    fig.update_traces(connectgaps=True, line={"dash": "dash"})
                     st.plotly_chart(fig, use_container_width=True)
                     missing_quarters = chart_df.loc[chart_df["Value"].isna(), "Period"].tolist()
                     if missing_quarters:
                         st.caption(
-                            "No standalone quarterly value in the uploaded documents for "
+                            "Dashed line bridges missing quarters; no values are estimated for "
                             + ", ".join(missing_quarters)
-                            + ". Cumulative H1/FY figures are intentionally excluded; upload those quarter results to fill the gaps."
+                            + ". Only the displayed markers are extracted observations. Cumulative H1/FY figures are intentionally excluded."
                         )
                 else:
                     st.info("No reviewed quarterly values are available for this metric.")
