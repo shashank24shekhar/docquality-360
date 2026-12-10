@@ -14,7 +14,7 @@ _MONTHS = (
 _DATE_RE = re.compile(
     rf"(?P<month_first>\b(?:{_MONTHS})\s+\d{{1,2}},?\s+20\d{{2}}\b)|"
     rf"(?P<day_first>\b\d{{1,2}}\s+(?:{_MONTHS})[,\s]+20\d{{2}}\b)|"
-    r"(?P<numeric>\b\d{1,2}[-/]\d{1,2}[-/]20\d{2}\b)",
+    r"(?P<numeric>\b\d{1,2}[./-]\d{1,2}[./-]20\d{2}\b)",
     re.I,
 )
 
@@ -25,7 +25,7 @@ def _parse_date(text):
         return None
     token = match.group(0).replace(",", " ")
     for fmt in ("%b %d %Y", "%B %d %Y", "%d %b %Y", "%d %B %Y",
-                "%d-%m-%Y", "%d/%m/%Y", "%m-%d-%Y", "%m/%d/%Y"):
+                "%d-%m-%Y", "%d/%m/%Y", "%d.%m.%Y", "%m-%d-%Y", "%m/%d/%Y", "%m.%d.%Y"):
         try:
             return datetime.strptime(token.strip(), fmt).date()
         except ValueError:
