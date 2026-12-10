@@ -2052,11 +2052,11 @@ else:
             )
             facts = facts[segment_labels == selected_segment].copy()
             if selected_segment == "Unknown":
-                st.warning("Business segment is not identified in the source facts. These values must not be treated as consolidated company results.")
+                st.warning("Business segment is not identified in the source facts. To prevent mixing Base Business and Ibuprofen figures, the scorecard and derived ratios are withheld until segment classification is available. Raw facts remain visible below.")
+                model, periods = {}, []
             else:
                 st.caption(f"Figures below are restricted to the **{selected_segment}** segment. Ratios use only values from this segment and reporting period.")
-
-            model, periods = company_financial_model(facts)
+                model, periods = company_financial_model(facts)
             # Default to the latest quarter with usable headline data, but let
             # analysts inspect any extracted reporting period, including H1/FY.
             quarter_periods = [p for p in periods if re.match(r"^Q[1-4] FY\d{2}$", p)]
@@ -2343,11 +2343,12 @@ else:
                 detail["Period order"] = detail["reporting_period"].apply(period_sort_key)
                 detail = detail.sort_values(["Period order", "metric"], ascending=[False, True])
                 detail_columns = ["metric", "reported_value", "unit", "currency", "reporting_period",
-                                   "confidence", "review_status", "filename"]
+                                   "business_segment", "statement_scope", "confidence", "review_status", "filename"]
                 detail_columns = [col for col in detail_columns if col in detail.columns]
                 show = detail[detail_columns].rename(columns={
                     "metric": "Metric", "reported_value": "Reported value", "unit": "Unit",
                     "currency": "Currency", "reporting_period": "Period",
+                    "business_segment": "Business segment", "statement_scope": "Statement scope",
                     "confidence": "Confidence", "review_status": "Review status",
                     "filename": "Source document"
                 })
