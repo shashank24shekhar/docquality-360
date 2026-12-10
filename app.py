@@ -139,22 +139,22 @@ def init_db():
             "SELECT id, document_id, metric, reporting_period, confidence FROM financial_facts ORDER BY id"
         ).fetchall()
         def _period_key(value):
-            label = re.sub(r"\\s+", " ", str(value or "").strip().upper())
+            label = re.sub(r"\s+", " ", str(value or "").strip().upper())
             label = re.sub(r"[-_]+", " ", label)
-            label = re.sub(r"\\s+", " ", label)
-            q = re.search(r"\\bQ([1-4])\\s*FY\\s*(\\d{2,4})\\b", label)
+            label = re.sub(r"\s+", " ", label)
+            q = re.search(r"\bQ([1-4])\s*FY\s*(\d{2,4})\b", label)
             if q:
                 quarter, year = q.groups()
                 return f"Q{quarter} FY{str(int(year) % 100).zfill(2)}"
-            q = re.search(r"\\bFY\\s*(\\d{2,4})\\s*Q([1-4])\\b", label)
+            q = re.search(r"\bFY\s*(\d{2,4})\s*Q([1-4])\b", label)
             if q:
                 year, quarter = q.groups()
                 return f"Q{quarter} FY{str(int(year) % 100).zfill(2)}"
-            h = re.search(r"\\bH1\\s*FY\\s*(\\d{2,4})\\b|\\bFY\\s*(\\d{2,4})\\s*H1\\b", label)
+            h = re.search(r"\bH1\s*FY\s*(\d{2,4})\b|\bFY\s*(\d{2,4})\s*H1\b", label)
             if h:
                 year = next(x for x in h.groups() if x)
                 return f"H1 FY{str(int(year) % 100).zfill(2)}"
-            fy = re.search(r"\\bFY\\s*(\\d{2,4})\\b", label)
+            fy = re.search(r"\bFY\s*(\d{2,4})\b", label)
             if fy:
                 return f"FY{str(int(fy.group(1)) % 100).zfill(2)}"
             return label
@@ -194,22 +194,22 @@ def safe_filename(name):
 
 def canonical_reporting_period(value):
     """Normalize equivalent fiscal period labels to one stable representation."""
-    label = re.sub(r"\\s+", " ", str(value or "").strip().upper())
+    label = re.sub(r"\s+", " ", str(value or "").strip().upper())
     label = re.sub(r"[-_]+", " ", label)
-    label = re.sub(r"\\s+", " ", label)
-    match = re.search(r"\\bQ([1-4])\\s*FY\\s*(\\d{2,4})\\b", label)
+    label = re.sub(r"\s+", " ", label)
+    match = re.search(r"\bQ([1-4])\s*FY\s*(\d{2,4})\b", label)
     if match:
         quarter, year = match.groups()
         return f"Q{quarter} FY{str(int(year) % 100).zfill(2)}"
-    match = re.search(r"\\bFY\\s*(\\d{2,4})\\s*Q([1-4])\\b", label)
+    match = re.search(r"\bFY\s*(\d{2,4})\s*Q([1-4])\b", label)
     if match:
         year, quarter = match.groups()
         return f"Q{quarter} FY{str(int(year) % 100).zfill(2)}"
-    match = re.search(r"\\bH1\\s*FY\\s*(\\d{2,4})\\b|\\bFY\\s*(\\d{2,4})\\s*H1\\b", label)
+    match = re.search(r"\bH1\s*FY\s*(\d{2,4})\b|\bFY\s*(\d{2,4})\s*H1\b", label)
     if match:
         year = next(x for x in match.groups() if x)
         return f"H1 FY{str(int(year) % 100).zfill(2)}"
-    match = re.search(r"\\bFY\\s*(\\d{2,4})\\b", label)
+    match = re.search(r"\bFY\s*(\d{2,4})\b", label)
     if match:
         return f"FY{str(int(match.group(1)) % 100).zfill(2)}"
     return label
@@ -512,8 +512,8 @@ def extract_financial_facts(page_results, tables, reporting_period):
         if numeric is None:
             return
         ev = clean_text(evidence)
-        inferred_currency = currency or ("INR" if re.search(r"\\b(rs\\.?|inr|₹)\\b", ev, re.I) else None)
-        inferred_unit = unit or ("Crores" if re.search(r"\\b(rs\\.?\\s*in\\s*crores?|in\\s*crores?)\\b", ev, re.I) else None)
+        inferred_currency = currency or ("INR" if re.search(r"\b(rs\.?|inr|₹)\b", ev, re.I) else None)
+        inferred_unit = unit or ("Crores" if re.search(r"\b(rs\.?\s*in\s*crores?|in\s*crores?)\b", ev, re.I) else None)
         canonical_period = canonical_reporting_period(period or reporting_period)
         key = (metric, canonical_period)
         if key in seen:
