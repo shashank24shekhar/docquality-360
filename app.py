@@ -1782,13 +1782,25 @@ else:
         company = st.selectbox("Company", companies, index=companies.index(default_snapshot_company))
         with db() as conn:
             docs = pd.read_sql_query(
-                "SELECT id, filename, reporting_period, doc_type, extraction_score, created_at FROM documents WHERE company=? ORDER BY created_at DESC",
+                "SELECT id, filename, reporting_period, doc_type, extraction_score, enrichment_status, created_at FROM documents WHERE company=? ORDER BY created_at DESC",
                 conn, params=(company,))
             facts = pd.read_sql_query(
                 """SELECT f.*, d.filename, d.created_at AS document_created_at
                    FROM financial_facts f JOIN documents d ON d.id=f.document_id
                    WHERE f.company=? ORDER BY d.created_at DESC, f.id DESC""",
                 conn, params=(company,))
+
+        st.subheader("Document enrichment status")
+        status_view = docs[["filename", "reporting_period", "doc_type", "enrichment_status", "created_at"]].copy()
+        status_view["enrichment_status"] = status_view["enrichment_status"].fillna("Extracted")
+        status_view = status_view.rename(columns={
+            "filename": "Document", "reporting_period": "Reporting period",
+            "doc_type": "Document type", "enrichment_status": "Data status",
+            "created_at": "Last updated"
+        })
+        st.dataframe(status_view, use_container_width=True, hide_index=True)
+        st.caption("Extracted = source facts are available but have not completed enrichment. Enriched = automated mapping and normalisation completed without outstanding flags. Needs validation = enrichment ran, but exceptions remain to be checked.")
+
         if facts.empty:
             st.info("No financial facts have been extracted for this company yet.")
         else:
