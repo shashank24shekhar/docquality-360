@@ -575,7 +575,9 @@ def extract_financial_facts(page_results, tables, reporting_period):
             ("Profit Before Tax", ["profit before tax", "profit/(loss) before tax", "profit / (loss) before tax"]),
             ("Profit After Tax", ["net profit/(loss) after tax", "net profit / (loss) after tax", "profit after tax", "profit for the period"]),
             ("EPS", ["basic eps", "diluted eps", "earnings per equity share"]),
-            ("Operating Cash Flow", ["net cash generated from operating activities"]),
+            ("Operating Cash Flow", ["net cash generated from operating activities", "net cash from operating activities"]),
+            ("Depreciation & Amortisation", ["depreciation amortisation and impairment charge", "depreciation and amortisation", "depreciation amortisation"]),
+            ("Cash Generated from Operations", ["cash generated from operations"]),
             ("EBITDA", ["ebitda"]),
             ("Finance Costs", ["finance costs"]),
             ("Total Assets", ["total assets"]),
@@ -741,6 +743,14 @@ def extract_financial_facts(page_results, tables, reporting_period):
             elif "current liabilities" in normalized_line and "non current liabilities" not in normalized_line:
                 balance_section = "current"
             metric = metric_for(line_text)
+            # Cash-flow reconciliation rows repeat P&L labels (for example,
+            # finance costs and pre-associate profit). They are adjustments,
+            # not additional P&L facts, so do not merge them into the same key.
+            if page_is_cashflow and metric in {
+                "Finance Costs", "Profit Before Tax", "Profit After Tax",
+                "Revenue", "Total Income", "EPS", "EBITDA"
+            }:
+                continue
             if metric == "Borrowings":
                 if balance_section == "noncurrent":
                     metric = "Non-current Borrowings"
@@ -908,13 +918,25 @@ def company_financial_model(facts):
             row[metric] = fact_value(frame, metric, period)
         revenue = row.get("Revenue")
         pat = row.get("Profit After Tax")
+        pbt = row.get("Profit Before Tax")
+        finance_costs = row.get("Finance Costs")
+        depreciation = row.get("Depreciation & Amortisation")
         ebitda = row.get("EBITDA")
+        # EBITDA is derived only when all inputs belong to the same reporting
+        # period. Do not mix H1 cash-flow adjustments with quarterly P&L facts.
+        if ebitda is None and pbt is not None and finance_costs is not None and depreciation is not None:
+            ebitda = pbt + finance_costs + depreciation
+            row["EBITDA (derived)"] = ebitda
         if revenue not in (None, 0):
             row["PAT Margin (derived)"] = (pat / revenue * 100) if pat is not None else None
+            row["PBT Margin (derived)"] = (pbt / revenue * 100) if pbt is not None else None
             row["EBITDA Margin (derived)"] = (ebitda / revenue * 100) if ebitda is not None else None
+            row["Finance Cost / Revenue (derived)"] = (finance_costs / revenue * 100) if finance_costs is not None else None
         else:
             row["PAT Margin (derived)"] = None
+            row["PBT Margin (derived)"] = None
             row["EBITDA Margin (derived)"] = None
+            row["Finance Cost / Revenue (derived)"] = None
         borrowings = row.get("Borrowings")
         current_borrowings = row.get("Current Borrowings")
         noncurrent_borrowings = row.get("Non-current Borrowings")
@@ -923,6 +945,21 @@ def company_financial_model(facts):
             row["Borrowings (derived)"] = borrowings
         cash = row.get("Cash & Cash Equivalents")
         row["Net Debt (derived)"] = (borrowings - cash) if borrowings is not None and cash is not None else None
+        current_assets = row.get("Current Assets")
+        current_liabilities = row.get("Current Liabilities")
+        row["Current Ratio (derived)"] = (
+            current_assets / current_liabilities
+            if current_assets is not None and current_liabilities not in (None, 0) else None
+        )
+        total_equity = row.get("Total Equity")
+        row["Debt / Equity (derived)"] = (
+            borrowings / total_equity
+            if borrowings is not None and total_equity not in (None, 0) else None
+        )
+        operating_cash = row.get("Operating Cash Flow")
+        row["Operating Cash Flow / PAT (derived)"] = (
+            operating_cash / pat if operating_cash is not None and pat not in (None, 0) else None
+        )
         model[period] = row
     return model, periods
 
@@ -1230,7 +1267,10 @@ else:
             c3.metric("Financial facts", len(facts))
             c4.metric("Needs review", unresolved)
             if unresolved:
-                st.warning(f"{unresolved} extracted values need review. They are excluded from headline calculations until resolved.")
+                st.warning(
+                    f"{unresolved} extracted values have conflicting evidence and are excluded from headline calculations. "
+                    "Pending-review facts with a single unconflicted value are included provisionally."
+                )
             if latest_period:
                 st.caption(f"Latest available period: {latest_period} · YoY comparison: {prior_period or 'not available'}")
 
