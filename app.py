@@ -180,7 +180,25 @@ def extract_pdf(data):
                     pass
 
             methods.add(method)
-            page_results.append({"page": page_no, "text": page_text, "method": method})
+            # Preserve visual row grouping and horizontal positions for layout-aware parsing.
+            layout_groups = {}
+            for word in page.get_text("words", sort=True) or []:
+                if len(word) >= 8:
+                    key = (int(word[5]), int(word[6]))
+                    layout_groups.setdefault(key, []).append({
+                        "text": str(word[4]), "x0": float(word[0]), "x1": float(word[2]),
+                        "y0": float(word[1]), "y1": float(word[3])
+                    })
+            layout_lines = []
+            for key, line_words in sorted(
+                layout_groups.items(),
+                key=lambda item: (min(w["y0"] for w in item[1]), min(w["x0"] for w in item[1]))
+            ):
+                line_words.sort(key=lambda w: w["x0"])
+                layout_lines.append({"text": " ".join(w["text"] for w in line_words), "words": line_words})
+            page_results.append({
+                "page": page_no, "text": page_text, "method": method, "layout_lines": layout_lines
+            })
 
     # pdfplumber keeps row/column relationships where tables are detectable.
     if pdfplumber is not None:
@@ -385,24 +403,43 @@ def extract_financial_facts(page_results, tables, reporting_period):
     seen = set()
 
     def period_from_header(header, fallback):
+        """Interpret multi-row financial table headers, including comparative dates."""
         h = clean_text(header).lower()
-        m = re.search(r"september\s+30,?\s*(20\d{2})", h)
-        if m:
-            year = int(m.group(1))
-            if "year to date" in h or "period ended" in h:
-                return f"H1 FY{str(year + 1)[-2:]}" if "year to date" in h else f"Period ended Sep 30 {year}"
-            return f"Q2 FY{str(year + 1)[-2:]}" if "three months" in h else fallback
-        m = re.search(r"june\s+30,?\s*(20\d{2})", h)
-        if m:
-            year = int(m.group(1))
-            return f"Q1 FY{str(year + 1)[-2:]}"
-        m = re.search(r"march\s+31,?\s*(20\d{2})", h)
-        if m:
-            return f"FY{str(int(m.group(1)))[-2:]}"
-        m = re.search(r"september\s+30,?\s*(20\d{2})", h)
-        if m:
-            return f"H1 FY{str(int(m.group(1)) + 1)[-2:]}"
-        return fallback
+        months = {
+            "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+            "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+        }
+        month_pattern = r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+        day_month = re.search(r"\b(\d{1,2})[\s/-]+" + month_pattern + r"[,\s/-]+(20\d{2})\b", h, re.I)
+        month_day = re.search(r"\b" + month_pattern + r"\s+(\d{1,2}),?\s+(20\d{2})\b", h, re.I)
+        numeric_date = re.search(r"\b(\d{1,2})[-/](\d{1,2})[-/](20\d{2})\b", h)
+        if day_month:
+            day, month_token, year = day_month.groups()
+            month_number, year = months[month_token[:3].lower()], int(year)
+        elif month_day:
+            month_token, day, year = month_day.groups()
+            month_number, year = months[month_token[:3].lower()], int(year)
+        elif numeric_date:
+            day, month_number, year = numeric_date.groups()
+            month_number, year = int(month_number), int(year)
+        else:
+            year_match = re.search(r"\b20\d{2}\b", h)
+            if not year_match:
+                return fallback
+            year = int(year_match.group(0))
+            if any(x in h for x in ("year ended", "twelve months", "annual")):
+                return f"FY{str(year)[-2:]}"
+            return fallback
+        if not 1 <= month_number <= 12:
+            return fallback
+        fy_end = year + 1 if month_number >= 4 else year
+        fy = f"FY{str(fy_end)[-2:]}"
+        if any(x in h for x in ("year ended", "twelve months", "annual")):
+            return fy
+        if any(x in h for x in ("six months", "half year", "year to date", "six-month")):
+            return f"H1 {fy}"
+        quarter = ((month_number - 4) % 12) // 3 + 1
+        return f"Q{quarter} {fy}"
 
     def add(metric, value, page, evidence, confidence, period, unit=None, currency=None):
         raw = clean_text(value)
@@ -427,7 +464,9 @@ def extract_financial_facts(page_results, tables, reporting_period):
         n = normalized(label)
         # Specific labels must win before broad aliases.
         rules = [
-            ("Revenue", ["revenue from operations", "total income", "revenue"]),
+            ("Revenue", ["revenue from operations", "total revenue", "revenue"]),
+            ("Total Income", ["total income"]),
+            ("Profit Before Tax", ["profit before tax", "profit/(loss) before tax", "profit / (loss) before tax"]),
             ("Profit After Tax", ["net profit/(loss) after tax", "net profit / (loss) after tax", "profit after tax", "profit for the period"]),
             ("EPS", ["basic eps", "diluted eps", "earnings per equity share"]),
             ("Operating Cash Flow", ["net cash generated from operating activities"]),
@@ -463,8 +502,17 @@ def extract_financial_facts(page_results, tables, reporting_period):
             [clean_text(table.get("page_context", ""))] +
             [clean_text(cell) for row in rows[:5] for cell in row if cell]
         )
-        table_unit = "Crores" if re.search(r"\b(rs\.?\s*in\s*crores?|in\s*crores?)\b", unit_context, re.I) else None
-        table_currency = "INR" if table_unit or re.search(r"\b(inr|rupees|rs\.?)\b", unit_context, re.I) else None
+        unit_match = re.search(
+            r"(?:rs\.?|inr|₹)\s*(?:in\s*)?(crores?|lakhs?|millions?|billions?)|\bin\s+(crores?|lakhs?|millions?|billions?)",
+            unit_context, re.I
+        )
+        unit_token = next((g for g in unit_match.groups() if g), "") if unit_match else ""
+        unit_names = {
+            "crore": "Crores", "crores": "Crores", "lakh": "Lakhs", "lakhs": "Lakhs",
+            "million": "Millions", "millions": "Millions", "billion": "Billions", "billions": "Billions",
+        }
+        table_unit = unit_names.get(unit_token.lower()) if unit_token else None
+        table_currency = "INR" if table_unit or re.search(r"\b(inr|rupees|rs\.?)\b|₹", unit_context, re.I) else None
 
         expanded_rows = []
         for original_row in rows:
@@ -499,28 +547,33 @@ def extract_financial_facts(page_results, tables, reporting_period):
     # Use PyMuPDF word coordinates to group text into visual rows and retain x-position order.
     for page_data in page_results:
         page_no = page_data["page"]
-        if any(f["page"] == page_no for f in facts):
-            continue
-        try:
-            import fitz
-            # The original page object is not retained, so this fallback uses extracted lines.
-            lines = [clean_text(x) for x in page_data["text"].splitlines() if clean_text(x)]
-            page_unit = "Crores" if any(re.search(r"\b(rs\.?\s*in\s*crores?|in\s*crores?)\b", x, re.I) for x in lines[:12]) else None
-            page_currency = "INR" if page_unit else None
-            for i, line in enumerate(lines):
-                metric = metric_for(line)
-                if not metric:
-                    continue
-                nums = re.findall(r"\(?-?\d[\d,]*(?:\.\d+)?\)?", line)
-                if not nums and i + 1 < len(lines):
-                    nums = re.findall(r"\(?-?\d[\d,]*(?:\.\d+)?\)?", lines[i + 1])
-                if not nums:
-                    continue
-                # Only use a line fallback when it contains a single unambiguous value.
-                if len(nums) == 1:
-                    add(metric, nums[0], page_no, line, "Low", reporting_period, page_unit, page_currency)
-        except Exception:
-            continue
+        layout_lines = page_data.get("layout_lines") or []
+        lines = [clean_text(x.get("text", "")) for x in layout_lines]
+        if not lines:
+            lines = [clean_text(x) for x in page_data["text"].splitlines()]
+        page_context = " ".join([page_data.get("text", "")] + lines[:15])
+        page_unit_match = re.search(
+            r"(?:rs\.?|inr|₹)\s*(?:in\s*)?(crores?|lakhs?|millions?|billions?)|\bin\s+(crores?|lakhs?|millions?|billions?)",
+            page_context, re.I
+        )
+        unit_token = next((g for g in page_unit_match.groups() if g), "") if page_unit_match else ""
+        page_unit = {
+            "crore": "Crores", "crores": "Crores", "lakh": "Lakhs", "lakhs": "Lakhs",
+            "million": "Millions", "millions": "Millions", "billion": "Billions", "billions": "Billions",
+        }.get(unit_token.lower()) if unit_token else None
+        page_currency = "INR" if page_unit or re.search(r"\b(inr|rupees|rs\.?)\b|₹", page_context, re.I) else None
+        existing_metric_pages = {(f["metric"], f["page"]) for f in facts}
+        for i, line in enumerate(lines):
+            metric = metric_for(line)
+            if not metric or (metric, page_no) in existing_metric_pages:
+                continue
+            nums = re.findall(r"\(?-?\d[\d,]*(?:\.\d+)?\)?", line)
+            if not nums and i + 1 < len(lines):
+                nums = re.findall(r"\(?-?\d[\d,]*(?:\.\d+)?\)?", lines[i + 1])
+            # Avoid inventing comparative periods when the flattened line has no column headers.
+            if len(nums) == 1:
+                add(metric, nums[0], page_no, line, "Low", reporting_period, page_unit, page_currency)
+
     return facts
 
 
@@ -775,6 +828,28 @@ elif module == "Document Management":
                     path.unlink()
             st.success("Document and associated extracted facts deleted.")
             st.rerun()
+
+        st.subheader("Bulk delete")
+        bulk_ids = st.multiselect(
+            "Select multiple documents",
+            docs["id"].tolist(),
+            format_func=lambda x: f"#{x} · {docs.loc[docs.id == x, 'filename'].iloc[0]}"
+        )
+        bulk_confirm = st.checkbox("I understand this permanently deletes all selected documents and their extracted facts.", key="confirm_bulk_delete")
+        if st.button("Delete selected documents", disabled=not (bulk_ids and bulk_confirm)):
+            with db() as conn:
+                placeholders = ",".join("?" for _ in bulk_ids)
+                params = tuple(int(x) for x in bulk_ids)
+                rows = conn.execute(f"SELECT stored_path FROM documents WHERE id IN ({placeholders})", params).fetchall()
+                conn.execute(f"DELETE FROM financial_facts WHERE document_id IN ({placeholders})", params)
+                conn.execute(f"DELETE FROM documents WHERE id IN ({placeholders})", params)
+            for row in rows:
+                if row["stored_path"]:
+                    path = ROOT / row["stored_path"]
+                    if path.exists():
+                        path.unlink()
+            st.success(f"Deleted {len(bulk_ids)} documents and their extracted facts.")
+            st.rerun()
         st.divider()
         st.subheader("Reset document repository")
         st.caption("This permanently deletes every committed document, all extracted financial facts and stored uploaded PDFs. It does not delete application code.")
@@ -790,6 +865,12 @@ elif module == "Document Management":
                     path = ROOT / row["stored_path"]
                     if path.exists():
                         path.unlink()
+            for orphan in UPLOADS.glob("*.pdf"):
+                try:
+                    orphan.unlink()
+                except OSError:
+                    pass
+            st.session_state.pop("scan_results", None)
             st.success("Repository cleared. You can now start a fresh test.")
             st.rerun()
 
