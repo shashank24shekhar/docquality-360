@@ -1181,40 +1181,7 @@ def enrich_company(company):
                 "UPDATE documents SET enrichment_status=? WHERE id=?",
                 ("Needs validation" if doc_issues else "Enriched", document["id"])
             )
-    with db() as conn:
-        summary = conn.execute(
-            """SELECT
-                   COUNT(*) AS facts_total,
-                   SUM(CASE WHEN e.canonical_metric <> 'Unmapped' THEN 1 ELSE 0 END) AS mapped,
-                   SUM(CASE WHEN e.normalized_value IS NOT NULL THEN 1 ELSE 0 END) AS normalized,
-                   SUM(CASE WHEN e.inr_value IS NOT NULL THEN 1 ELSE 0 END) AS inr_ready,
-                   SUM(CASE WHEN COALESCE(e.validation_flags, '[]') NOT IN ('[]', '') THEN 1 ELSE 0 END) AS flagged,
-                   SUM(CASE WHEN e.validation_flags LIKE '%Historical FX rate required%' THEN 1 ELSE 0 END) AS fx_pending
-               FROM financial_facts f
-               JOIN documents d ON d.id=f.document_id
-               LEFT JOIN enriched_financial_facts e ON e.raw_fact_id=f.id
-               WHERE d.company=?""",
-            (company,)
-        ).fetchone()
-        document_count = conn.execute(
-            "SELECT COUNT(*) FROM documents WHERE company=?", (company,)
-        ).fetchone()[0]
-        status_rows = conn.execute(
-            "SELECT enrichment_status, COUNT(*) AS count FROM documents WHERE company=? GROUP BY enrichment_status",
-            (company,)
-        ).fetchall()
-    return {
-        "company": company,
-        "documents": int(document_count or 0),
-        "facts_total": int(summary["facts_total"] or 0),
-        "mapped": int(summary["mapped"] or 0),
-        "normalized": int(summary["normalized"] or 0),
-        "inr_ready": int(summary["inr_ready"] or 0),
-        "flagged": int(summary["flagged"] or 0),
-        "fx_pending": int(summary["fx_pending"] or 0),
-        "status": "Needs validation" if issues else ("Enriched" if processed else "No financial facts found"),
-        "status_breakdown": {row["enrichment_status"]: int(row["count"]) for row in status_rows},
-    }
+    return processed, issues
 
 
 def company_health_status(metric, value):
