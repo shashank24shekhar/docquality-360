@@ -1450,6 +1450,11 @@ def trend_status(current, previous, higher_is_better=True):
 st.title("📊 DocQuality 360")
 st.caption("Document intelligence for reliable company financial information.")
 
+# Start each new browser session on Home, while preserving in-session navigation.
+if "workspace_v2_initialized" not in st.session_state:
+    st.session_state["workspace_v2"] = "Home"
+    st.session_state["workspace_v2_initialized"] = True
+
 # Apply navigation requests before the sidebar widget is instantiated.
 if "pending_workspace_v2" in st.session_state:
     st.session_state["workspace_v2"] = st.session_state.pop("pending_workspace_v2")
