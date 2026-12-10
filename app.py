@@ -1370,6 +1370,9 @@ else:
             if revenue is not None and prior_revenue not in (None, 0):
                 revenue_delta = (revenue / prior_revenue - 1) * 100
             pat = latest.get("Profit After Tax")
+            pbt = latest.get("Profit Before Tax")
+            pbt_margin = latest.get("PBT Margin (derived)")
+            finance_cost_ratio = latest.get("Finance Cost / Revenue (derived)")
             ebitda_margin = latest.get("EBITDA Margin (derived)")
             ebitda_margin_is_derived = latest.get("EBITDA (derived)") is not None
             if ebitda_margin is None:
@@ -1406,20 +1409,28 @@ else:
 
             rev_unit, rev_currency = metric_unit("Revenue")
             pat_unit, pat_currency = metric_unit("Profit After Tax")
+            pbt_unit, pbt_currency = metric_unit("Profit Before Tax")
+            finance_unit, finance_currency = metric_unit("Finance Costs")
             col1, col2 = st.columns(2)
             with col1:
                 metric_card("Revenue", display_amount(revenue, rev_unit, rev_currency),
                             f"{revenue_delta:+.1f}% YoY" if revenue_delta is not None else None,
                             "Year-over-year comparison uses the same fiscal quarter or full financial year.")
+                metric_card("Profit Before Tax", display_amount(pbt, pbt_unit, pbt_currency))
                 metric_card("Profit After Tax", display_amount(pat, pat_unit, pat_currency))
+                metric_card("PAT Margin", f"{pat_margin:.1f}%" if pat_margin is not None else None,
+                            help_text="Calculated from PAT divided by revenue for the same reporting period.")
             with col2:
                 metric_card("EBITDA Margin (proxy)" if ebitda_margin_is_derived else "EBITDA Margin (calculated)",
                             f"{ebitda_margin:.1f}%" if ebitda_margin is not None else None,
                             help_text=("EBITDA proxy derived as PBT + finance costs + depreciation/amortisation, then divided by revenue; all inputs share the same period."
                                        if ebitda_margin_is_derived else
                                        "Calculated as reported EBITDA divided by revenue for the same reporting period."))
-                metric_card("PAT Margin", f"{pat_margin:.1f}%" if pat_margin is not None else None,
-                            help_text="Calculated from PAT divided by revenue for the same reporting period.")
+                metric_card("PBT Margin", f"{pbt_margin:.1f}%" if pbt_margin is not None else None,
+                            help_text="Calculated from PBT divided by revenue for the same reporting period.")
+                metric_card("Finance Costs", display_amount(latest.get("Finance Costs"), finance_unit, finance_currency))
+                metric_card("Finance Costs / Revenue", f"{finance_cost_ratio:.1f}%" if finance_cost_ratio is not None else None,
+                            help_text="Finance costs divided by revenue for the selected reporting period.")
             st.caption("Values use the best-supported candidate for the selected period. Consolidated facts are preferred internally; where only unclassified or standalone facts exist, they may be used with a lower confidence score. Ratios are calculated only from period-aligned inputs.")
 
             st.divider()
