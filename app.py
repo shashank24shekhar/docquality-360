@@ -1290,6 +1290,9 @@ else:
             net_debt = latest.get("Net Debt (derived)")
             if net_debt is None:
                 net_debt = latest.get("Net Debt")
+            borrowings = latest.get("Borrowings")
+            if borrowings is None:
+                borrowings = latest.get("Borrowings (derived)")
 
             def display_amount(value, unit="Crores", currency="₹"):
                 if value is None:
@@ -1346,15 +1349,13 @@ else:
                                "Latest reading": f"{current_pat_margin:.1f}%" if current_pat_margin is not None else "Not available",
                                "Assessment": profit_status,
                                "Basis": "PAT ÷ revenue; compared with same period last year where available"})
-            current_assets = latest.get("Current Assets")
-            current_liabilities = latest.get("Current Liabilities")
-            current_ratio = current_assets / current_liabilities if current_assets is not None and current_liabilities not in (None, 0) else None
+            current_ratio = latest.get("Current Ratio (derived)")
             indicators.append({"Dimension": "Liquidity", "Indicator": "Current ratio",
                                "Latest reading": f"{current_ratio:.2f}x" if current_ratio is not None else "Not available",
                                "Assessment": "Calculated" if current_ratio is not None else "Not available",
-                               "Basis": "Current assets ÷ current liabilities; requires both balance-sheet values"})
+                               "Basis": "Current assets ÷ current liabilities from the same balance-sheet date"})
             total_equity = latest.get("Total Equity")
-            debt_equity = latest.get("Borrowings") / total_equity if latest.get("Borrowings") is not None and total_equity not in (None, 0) else None
+            debt_equity = borrowings / total_equity if borrowings is not None and total_equity not in (None, 0) else None
             leverage_reading = f"Net debt {display_amount(net_debt)}" if net_debt is not None else (
                 f"Debt / equity {debt_equity:.2f}x" if debt_equity is not None else "Not available")
             indicators.append({"Dimension": "Leverage", "Indicator": "Net debt / debt-to-equity",
@@ -1380,19 +1381,61 @@ else:
                                "Latest reading": f"{display_amount(rd)} ({rd_ratio:.1f}% of revenue)" if rd is not None and rd_ratio is not None else display_amount(rd),
                                "Assessment": "Reported" if rd is not None else "Not disclosed",
                                "Basis": "R&D expenditure and share of revenue; higher is not automatically better"})
+            pbt_margin = latest.get("PBT Margin (derived)")
+            indicators.append({"Dimension": "Profitability", "Indicator": "PBT margin",
+                               "Latest reading": f"{pbt_margin:.1f}%" if pbt_margin is not None else "Not available",
+                               "Assessment": "Calculated" if pbt_margin is not None else "Not available",
+                               "Basis": "Profit before tax ÷ revenue"})
+            finance_burden = latest.get("Finance Cost / Revenue (derived)")
+            indicators.append({"Dimension": "Debt servicing", "Indicator": "Finance costs / revenue",
+                               "Latest reading": f"{finance_burden:.1f}%" if finance_burden is not None else "Not available",
+                               "Assessment": "Calculated" if finance_burden is not None else "Not available",
+                               "Basis": "Finance costs ÷ revenue; interpret alongside debt and operating profit"})
             st.dataframe(pd.DataFrame(indicators), use_container_width=True, hide_index=True)
+
+            st.subheader("Analyst observations")
+            observations = []
+            if revenue_delta is not None:
+                direction = "increased" if revenue_delta >= 0 else "declined"
+                observations.append(f"Revenue {direction} **{abs(revenue_delta):.1f}%** versus {prior_period}.")
+            if pat is not None and prior.get("Profit After Tax") is not None:
+                prior_pat = prior["Profit After Tax"]
+                if pat >= 0 > prior_pat:
+                    observations.append(f"Profit after tax moved from a loss of **{display_amount(prior_pat)}** to a profit of **{display_amount(pat)}**.")
+                elif pat < 0 <= prior_pat:
+                    observations.append(f"Profit after tax moved from a profit of **{display_amount(prior_pat)}** to a loss of **{display_amount(pat)}**.")
+                elif pat >= 0 and prior_pat >= 0:
+                    observations.append(f"Profit after tax changed from **{display_amount(prior_pat)}** to **{display_amount(pat)}**.")
+                else:
+                    observations.append(f"Loss after tax changed from **{display_amount(prior_pat)}** to **{display_amount(pat)}**.")
+            if pat_margin is not None:
+                observations.append(f"PAT margin is **{pat_margin:.2f}%** for {latest_period}.")
+            if finance_burden is not None:
+                observations.append(f"Finance costs are **{finance_burden:.2f}% of revenue**; assess this together with operating earnings and debt.")
+            if current_ratio is not None:
+                observations.append(f"Current ratio is **{current_ratio:.2f}x**, based on the latest balance-sheet values.")
+            if net_debt is not None:
+                observations.append(f"Net debt is **{display_amount(net_debt)}**.")
+            if operating_cash is not None:
+                observations.append(f"Operating cash flow is **{display_amount(operating_cash)}** for **{cashflow_period or latest_period}**.")
+            if observations:
+                for observation in observations:
+                    st.markdown(f"- {observation}")
+            else:
+                st.info("More reliable financial facts are needed before generating analyst observations.")
 
             st.divider()
             st.subheader("Historical financial performance")
             trend_options = [m for m in ["Revenue", "EBITDA", "Profit Before Tax", "Profit After Tax", "Finance Costs", "Operating Cash Flow"]
-                             if m in facts["metric"].unique()]
+                             if m in facts["metric"].unique() or
+                             (m == "EBITDA" and any("EBITDA (derived)" in row for row in model.values()))]
             if trend_options:
                 selected_metric = st.selectbox("Financial metric", trend_options)
                 # Use a consistent quarter-by-quarter axis. Cumulative H1/FY
                 # values are not comparable with single-quarter values.
                 quarterly_axis = ["Q2 FY26", "Q3 FY26", "Q4 FY26", "Q1 FY27"]
                 chart_rows = [
-                    {"Period": period, "Value": model.get(period, {}).get(selected_metric)}
+                    {"Period": period, "Value": model.get(period, {}).get(selected_metric) if model.get(period, {}).get(selected_metric) is not None else model.get(period, {}).get("EBITDA (derived)") if selected_metric == "EBITDA" else None}
                     for period in quarterly_axis
                 ]
                 chart_df = pd.DataFrame(chart_rows)
