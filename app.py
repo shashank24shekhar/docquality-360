@@ -762,7 +762,8 @@ def extract_financial_facts(page_results, tables, reporting_period):
         )
         table_currency, table_unit = detect_currency_unit(unit_context)
         table_scope, table_statement = classify_statement_context(unit_context)
-        table_segment = detect_business_segment(unit_context)
+        table_segments = detect_business_segments(unit_context)
+        table_segment = table_segments[0] if len(table_segments) == 1 else "Unknown"
 
         expanded_rows = []
         for original_row in rows:
@@ -803,10 +804,10 @@ def extract_financial_facts(page_results, tables, reporting_period):
                 evidence = f"{label} | {cell} | Column: {header} | Table unit: {table_unit or 'not detected'}"
                 row_unit = "INR/share" if metric == "EPS" else table_unit
                 row_currency = "INR" if metric == "EPS" else table_currency
-                effective_statement = table_statement
-                if effective_statement == "Other":
-                    effective_statement = classify_statement_context(unit_context, metric)[1]
-                column_segment = detect_business_segment(header) or table_segment
+                effective_statement = classify_statement_context(unit_context, metric)[1]
+                column_segment = detect_business_segment(header)
+                if column_segment == "Unknown":
+                    column_segment = table_segment
                 add(metric, cell, page, evidence, "High", period, row_unit, row_currency,
                     table_scope, effective_statement, column_segment)
 
