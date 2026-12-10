@@ -593,6 +593,9 @@ def extract_financial_facts(page_results, tables, reporting_period):
 
     def metric_for(label):
         n = normalized(label)
+        # Indian financial statements commonly prefix rows with section numerals
+        # (I, V, VII, XII, XVII). Remove the marker before matching the metric.
+        n = re.sub(r"^(?:i|ii|iii|iv|v|vi|vii|viii|ix|x|xi|xii|xiii|xiv|xv|xvi|xvii|xviii|xix|xx)\\s+", "", n)
         # PDF extraction sometimes renders EPS row markers as "al Basic EPS"
         # and "bl Diluted EPS". Strip only these known prefixes.
         n = re.sub(r"^(?:a|al|b|bl) (?=(?:basic|diluted) eps)", "", n)
@@ -607,8 +610,9 @@ def extract_financial_facts(page_results, tables, reporting_period):
             return None
         if n.startswith(("profit", "loss")) and "before tax" in n:
             return "Profit Before Tax"
-        if n.startswith(("profit after tax", "net profit after tax", "profit for the period",
-                         "profit for the year", "net profit loss after tax")):
+        if n.startswith(("profit after tax", "net profit after tax", "net profit loss after tax",
+                         "net profit loss after taxes", "profit for the period",
+                         "profit for the year")):
             return "Profit After Tax"
         # Specific labels must win before broad aliases.
         rules = [
@@ -839,7 +843,11 @@ def extract_financial_facts(page_results, tables, reporting_period):
             # Skip narrative paragraphs and note disclosures. A layout fact
             # must be a recognised financial statement row, not a sentence that
             # happens to mention a metric name.
-            if not re.match(r"^(?:revenue|total income|profit|loss|basic eps|diluted eps|earnings per share|finance costs|depreciation|total assets|current assets|total equity|total liabilities|current liabilities|borrowings|cash and cash equivalents|net cash|cash generated)", normalized(line_text)):
+            layout_label = re.sub(
+                r"^(?:i|ii|iii|iv|v|vi|vii|viii|ix|x|xi|xii|xiii|xiv|xv|xvi|xvii|xviii|xix|xx)\\s+",
+                "", normalized(line_text)
+            )
+            if not re.match(r"^(?:revenue|total income|profit|loss|net profit|basic eps|diluted eps|earnings per (?:equity )?share|finance costs|depreciation|total assets|current assets|total equity|total liabilities|current liabilities|borrowings|cash and cash equivalents|net cash|cash generated)", layout_label):
                 continue
             raw_tokens = []
             for word in words:
