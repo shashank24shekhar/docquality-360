@@ -1437,12 +1437,12 @@ st.title("📊 DocQuality 360")
 st.caption("Document intelligence for reliable company financial information.")
 
 # Apply navigation requests before the sidebar widget is instantiated.
-if "pending_workspace" in st.session_state:
-    st.session_state["workspace"] = st.session_state.pop("pending_workspace")
+if "pending_workspace_v2" in st.session_state:
+    st.session_state["workspace_v2"] = st.session_state.pop("pending_workspace_v2")
 
 module = st.sidebar.radio(
-    "Workspace", ["Home", "Upload & Extract", "Company Snapshot", "Enrich & Update", "Validate"],
-    key="workspace", index=0
+    "Workspace", ["Upload & Extract", "Company Snapshot", "Enrich & Update", "Validate", "Home"],
+    key="workspace_v2", index=0
 )
 st.sidebar.divider()
 st.sidebar.caption("Upload → Identify → Confirm → Extract → Snapshot")
@@ -1452,7 +1452,7 @@ if module != "Home":
     _nav_spacer, _home_action = st.columns([8, 1])
     with _home_action:
         if st.button("⌂ Home", key="global_home_button", use_container_width=True):
-            st.session_state["pending_workspace"] = "Home"
+            st.session_state["pending_workspace_v2"] = "Home"
             st.rerun()
 
 if module == "Upload & Extract":
@@ -1641,7 +1641,7 @@ elif module == "Home":
     if docs.empty:
         st.info("No companies yet. Upload and extract the first financial document to get started.")
         if st.button("Go to Upload & Extract", type="primary"):
-            st.session_state["pending_workspace"] = "Upload & Extract"
+            st.session_state["pending_workspace_v2"] = "Upload & Extract"
             st.rerun()
     else:
         summary_rows = []
@@ -1664,14 +1664,14 @@ elif module == "Home":
         c1, c2, c3 = st.columns(3)
         if c1.button("View Company Snapshot", use_container_width=True):
             st.session_state["snapshot_company"] = chosen_company
-            st.session_state["pending_workspace"] = "Company Snapshot"
+            st.session_state["pending_workspace_v2"] = "Company Snapshot"
             st.rerun()
         if c2.button("Enrich & Update", use_container_width=True):
             st.session_state["enrich_company"] = chosen_company
-            st.session_state["pending_workspace"] = "Enrich & Update"
+            st.session_state["pending_workspace_v2"] = "Enrich & Update"
             st.rerun()
         if c3.button("Upload document", use_container_width=True):
-            st.session_state["pending_workspace"] = "Upload & Extract"
+            st.session_state["pending_workspace_v2"] = "Upload & Extract"
             st.rerun()
 
     with st.expander("Document management · delete or reset test data"):
