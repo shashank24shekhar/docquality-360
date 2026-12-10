@@ -1353,6 +1353,10 @@ def trend_status(current, previous, higher_is_better=True):
 st.title("📊 DocQuality 360")
 st.caption("Document intelligence for reliable company financial information.")
 
+# Apply navigation requests before the sidebar widget is instantiated.
+if "pending_workspace" in st.session_state:
+    st.session_state["workspace"] = st.session_state.pop("pending_workspace")
+
 module = st.sidebar.radio(
     "Workspace", ["Home", "Upload & Extract", "Company Snapshot", "Enrich & Update", "Validate"],
     key="workspace", index=0
@@ -1537,7 +1541,7 @@ elif module == "Home":
     if docs.empty:
         st.info("No companies yet. Upload and extract the first financial document to get started.")
         if st.button("Go to Upload & Extract", type="primary"):
-            st.session_state["workspace"] = "Upload & Extract"
+            st.session_state["pending_workspace"] = "Upload & Extract"
             st.rerun()
     else:
         summary_rows = []
@@ -1560,11 +1564,11 @@ elif module == "Home":
         c1, c2, c3 = st.columns(3)
         if c1.button("View Company Snapshot", use_container_width=True):
             st.session_state["snapshot_company"] = chosen_company
-            st.session_state["workspace"] = "Company Snapshot"
+            st.session_state["pending_workspace"] = "Company Snapshot"
             st.rerun()
         if c2.button("Enrich & Update", type="primary", use_container_width=True):
             st.session_state["enrich_company"] = chosen_company
-            st.session_state["workspace"] = "Enrich & Update"
+            st.session_state["pending_workspace"] = "Enrich & Update"
             st.rerun()
         if c3.button("Upload document", use_container_width=True):
             st.session_state["workspace"] = "Upload & Extract"
