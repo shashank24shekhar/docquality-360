@@ -982,10 +982,10 @@ def fact_value(frame, metric, period):
         if re.match(r"Q[1-4] FY", period_label):
             if "three months ended" in ev or "three-month period" in ev:
                 return 5
-            if "year to date" in ev or "six months ended" in ev or "six-month" in ev:
+            if re.search(r"year[- ]to[- ]date", ev) or "six months ended" in ev or "six-month" in ev:
                 return 0
         elif period_label.startswith("H1 "):
-            if "year to date" in ev or "six months ended" in ev or "six-month" in ev:
+            if re.search(r"year[- ]to[- ]date", ev) or "six months ended" in ev or "six-month" in ev:
                 return 5
             if "three months ended" in ev:
                 return 1
