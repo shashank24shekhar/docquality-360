@@ -260,23 +260,23 @@ def company_candidates(filename, metadata, pages):
     # Fallback for a new company not yet present in the alias catalogue.
     # Prefer an explicit company-name label, then a legal entity suffix in the opening pages.
     if not results:
-        opening_raw = "\\n".join(p["text"] for p in pages[:4])
+        opening_raw = "\n".join(p["text"] for p in pages[:4])
         metadata_raw = " ".join(str(metadata.get(k) or "") for k in ["title", "subject", "author"])
         candidates = []
         explicit = re.search(
-            r"(?:company name|name of the company|corporate name)\\s*[:：-]\\s*([A-Z][A-Za-z0-9&.,'() -]{2,90})",
+            r"(?:company name|name of the company|corporate name)\s*[:：-]\s*([A-Z][A-Za-z0-9&.,'() -]{2,90})",
             opening_raw, re.I
         )
         if explicit:
             candidates.append(clean_text(explicit.group(1)).splitlines()[0][:90])
         legal = re.search(
-            r"\\b([A-Z][A-Za-z0-9&.,'() -]{2,75}?(?:Limited|Ltd\\.?|Inc\\.?|Corporation|Corp\\.?|PLC|LLP))\\b",
+            r"\b([A-Z][A-Za-z0-9&.,'() -]{2,75}?(?:Limited|Ltd\.?|Inc\.?|Corporation|Corp\.?|PLC|LLP))\b",
             opening_raw
         )
         if legal:
             candidates.append(clean_text(legal.group(1)))
         for candidate in candidates:
-            candidate = re.sub(r"\\s+", " ", candidate).strip(" .,:;-")
+            candidate = re.sub(r"\s+", " ", candidate).strip(" .,:;-")
             if len(candidate) >= 4:
                 results.append({"company": candidate, "score": 22, "evidence": ["opening pages; generic legal-entity match"]})
                 break
