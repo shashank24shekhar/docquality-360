@@ -199,6 +199,7 @@ def extract_pdf(data):
                                 "page": page_index + 1,
                                 "table_index": table_index + 1,
                                 "rows": rows,
+                                "page_context": page.extract_text() or "",
                             })
         except Exception:
             pass
@@ -459,7 +460,8 @@ def extract_financial_facts(page_results, tables, reporting_period):
         for col in range(width):
             headers.append(" ".join(clean_text(r[col]) for r in header_rows if col < len(r) and clean_text(r[col])))
         unit_context = " ".join(
-            clean_text(cell) for row in rows[:5] for cell in row if cell
+            [clean_text(table.get("page_context", ""))] +
+            [clean_text(cell) for row in rows[:5] for cell in row if cell]
         )
         table_unit = "Crores" if re.search(r"\b(rs\.?\s*in\s*crores?|in\s*crores?)\b", unit_context, re.I) else None
         table_currency = "INR" if table_unit or re.search(r"\b(inr|rupees|rs\.?)\b", unit_context, re.I) else None
@@ -560,7 +562,7 @@ def save_document(upload, analysis, company, fiscal_year, quarter, reporting_per
             """, (
                 doc_id, company, fact["metric"], fact["reported_value"],
                 fact["numeric_value"], fact["unit"], fact["currency"],
-                reporting_period, fact["page"], fact["evidence"],
+                fact.get("period") or reporting_period, fact["page"], fact["evidence"],
                 fact["confidence"], "Pending review", datetime.now().isoformat(timespec="seconds")
             ))
         return int(doc_id), False
