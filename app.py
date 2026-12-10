@@ -595,7 +595,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
         n = normalized(label)
         # Indian financial statements commonly prefix rows with section numerals
         # (I, V, VII, XII, XVII). Remove the marker before matching the metric.
-        n = re.sub(r"^(?:i|ii|iii|iv|v|vi|vii|viii|ix|x|xi|xii|xiii|xiv|xv|xvi|xvii|xviii|xix|xx)\\s+", "", n)
+        n = re.sub(r"^(?:i|ii|iii|iv|v|vi|vii|viii|ix|x|xi|xii|xiii|xiv|xv|xvi|xvii|xviii|xix|xx)\s+", "", n)
         # PDF extraction sometimes renders EPS row markers as "al Basic EPS"
         # and "bl Diluted EPS". Strip only these known prefixes.
         n = re.sub(r"^(?:a|al|b|bl) (?=(?:basic|diluted) eps)", "", n)
@@ -844,7 +844,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
             # must be a recognised financial statement row, not a sentence that
             # happens to mention a metric name.
             layout_label = re.sub(
-                r"^(?:i|ii|iii|iv|v|vi|vii|viii|ix|x|xi|xii|xiii|xiv|xv|xvi|xvii|xviii|xix|xx)\\s+",
+                r"^(?:i|ii|iii|iv|v|vi|vii|viii|ix|x|xi|xii|xiii|xiv|xv|xvi|xvii|xviii|xix|xx)\s+",
                 "", normalized(line_text)
             )
             if not re.match(r"^(?:revenue|total income|profit|loss|net profit|basic eps|diluted eps|earnings per (?:equity )?share|finance costs|depreciation|total assets|current assets|total equity|total liabilities|current liabilities|borrowings|cash and cash equivalents|net cash|cash generated)", layout_label):
