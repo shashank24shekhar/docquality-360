@@ -25,7 +25,7 @@ def detect_currency_unit(*contexts: object) -> Tuple[Optional[str], Optional[str
     # Prefer the more specific K-Cr notation over generic Cr.
     for pattern, unit in reversed(_UNIT_PATTERNS):
         if pattern.search(text):
-            return currency or "INR", unit
+            return currency, unit
     return currency, None
 
 
