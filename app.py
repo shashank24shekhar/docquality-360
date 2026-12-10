@@ -530,11 +530,22 @@ def extract_financial_facts(page_results, tables, reporting_period):
             existing = next((item for item in facts
                              if (item["metric"], item["period"]) == key), None)
             if existing and abs(existing["numeric_value"] - numeric) > 0.000001:
-                existing["review_status"] = "Needs review"
-                existing["confidence"] = "Low"
-                existing["evidence"] = (
-                    existing["evidence"] + f" | Conflicting value also extracted: {raw} ({ev[:180]})"
-                )[:600]
+                # Coordinate-aware row reconstruction is more reliable than a
+                # flattened table when column headers span multiple rows.
+                if ev.startswith("Layout row:") and not existing["evidence"].startswith("Layout row:"):
+                    existing.update({
+                        "reported_value": raw, "numeric_value": numeric,
+                        "unit": inferred_unit or existing["unit"],
+                        "currency": inferred_currency or existing["currency"],
+                        "page": page, "evidence": ev[:600],
+                        "confidence": "Medium", "review_status": "Pending review",
+                    })
+                elif not existing["evidence"].startswith("Layout row:"):
+                    existing["review_status"] = "Needs review"
+                    existing["confidence"] = "Low"
+                    existing["evidence"] = (
+                        existing["evidence"] + f" | Conflicting value also extracted: {raw} ({ev[:180]})"
+                    )[:600]
             return
         seen.add(key)
         facts.append({
