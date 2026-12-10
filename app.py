@@ -1087,6 +1087,35 @@ def normalize_financial_value(value, unit, metric):
     return float(value) * factor, "Millions", None
 
 
+def build_enrichment_summary(company, processed, issues):
+    """Summarise the completed run for the persistent UI confirmation."""
+    with db() as conn:
+        summary = conn.execute(
+            """SELECT
+                   COUNT(*) AS facts_total,
+                   SUM(CASE WHEN e.canonical_metric <> 'Unmapped' THEN 1 ELSE 0 END) AS mapped,
+                   SUM(CASE WHEN e.normalized_value IS NOT NULL THEN 1 ELSE 0 END) AS normalized,
+                   SUM(CASE WHEN e.inr_value IS NOT NULL THEN 1 ELSE 0 END) AS inr_ready,
+                   SUM(CASE WHEN COALESCE(e.validation_flags, '[]') NOT IN ('[]', '') THEN 1 ELSE 0 END) AS flagged,
+                   SUM(CASE WHEN e.validation_flags LIKE '%Historical FX rate required%' THEN 1 ELSE 0 END) AS fx_pending
+               FROM financial_facts f
+               JOIN documents d ON d.id=f.document_id
+               LEFT JOIN enriched_financial_facts e ON e.raw_fact_id=f.id
+               WHERE d.company=?""", (company,)
+        ).fetchone()
+        document_count = conn.execute("SELECT COUNT(*) FROM documents WHERE company=?", (company,)).fetchone()[0]
+    total = int(summary["facts_total"] or 0)
+    return {
+        "company": company, "documents": int(document_count or 0),
+        "facts_total": total, "mapped": int(summary["mapped"] or 0),
+        "normalized": int(summary["normalized"] or 0),
+        "inr_ready": int(summary["inr_ready"] or 0),
+        "flagged": int(summary["flagged"] or 0),
+        "fx_pending": int(summary["fx_pending"] or 0),
+        "status": "Needs validation" if issues else ("Enriched" if processed else "No financial facts found")
+    }
+
+
 def enrich_company(company):
     """Build the derived layer; source facts are never modified."""
     now = datetime.now().isoformat(timespec="seconds")
@@ -1152,7 +1181,40 @@ def enrich_company(company):
                 "UPDATE documents SET enrichment_status=? WHERE id=?",
                 ("Needs validation" if doc_issues else "Enriched", document["id"])
             )
-    return processed, issues
+    with db() as conn:
+        summary = conn.execute(
+            """SELECT
+                   COUNT(*) AS facts_total,
+                   SUM(CASE WHEN e.canonical_metric <> 'Unmapped' THEN 1 ELSE 0 END) AS mapped,
+                   SUM(CASE WHEN e.normalized_value IS NOT NULL THEN 1 ELSE 0 END) AS normalized,
+                   SUM(CASE WHEN e.inr_value IS NOT NULL THEN 1 ELSE 0 END) AS inr_ready,
+                   SUM(CASE WHEN COALESCE(e.validation_flags, '[]') NOT IN ('[]', '') THEN 1 ELSE 0 END) AS flagged,
+                   SUM(CASE WHEN e.validation_flags LIKE '%Historical FX rate required%' THEN 1 ELSE 0 END) AS fx_pending
+               FROM financial_facts f
+               JOIN documents d ON d.id=f.document_id
+               LEFT JOIN enriched_financial_facts e ON e.raw_fact_id=f.id
+               WHERE d.company=?""",
+            (company,)
+        ).fetchone()
+        document_count = conn.execute(
+            "SELECT COUNT(*) FROM documents WHERE company=?", (company,)
+        ).fetchone()[0]
+        status_rows = conn.execute(
+            "SELECT enrichment_status, COUNT(*) AS count FROM documents WHERE company=? GROUP BY enrichment_status",
+            (company,)
+        ).fetchall()
+    return {
+        "company": company,
+        "documents": int(document_count or 0),
+        "facts_total": int(summary["facts_total"] or 0),
+        "mapped": int(summary["mapped"] or 0),
+        "normalized": int(summary["normalized"] or 0),
+        "inr_ready": int(summary["inr_ready"] or 0),
+        "flagged": int(summary["flagged"] or 0),
+        "fx_pending": int(summary["fx_pending"] or 0),
+        "status": "Needs validation" if issues else ("Enriched" if processed else "No financial facts found"),
+        "status_breakdown": {row["enrichment_status"]: int(row["count"]) for row in status_rows},
+    }
 
 
 def company_health_status(metric, value):
@@ -1652,8 +1714,36 @@ elif module == "Enrich & Update":
         company = st.selectbox("Company", companies, index=companies.index(default_company))
         if st.button("Enrich & Update Company Snapshot", type="primary", use_container_width=True):
             processed, issues = enrich_company(company)
-            st.success(f"Processed {processed} facts. {issues} fact(s) need validation.")
+            st.session_state["last_enrichment_summary"] = build_enrichment_summary(company, processed, issues)
             st.rerun()
+
+        last_summary = st.session_state.get("last_enrichment_summary")
+        if last_summary and last_summary.get("company") == company:
+            st.divider()
+            st.subheader("Enrichment summary")
+            if last_summary["status"] == "Enriched":
+                st.success("Enrichment completed. The company data is updated and no validation exceptions were detected by the current rules.")
+            elif last_summary["status"] == "Needs validation":
+                st.warning("Enrichment completed with exceptions. Review the flagged facts in the Validate module before relying on the updated snapshot.")
+            else:
+                st.info("No financial facts were available to enrich for this company.")
+
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Documents processed", last_summary["documents"])
+            m2.metric("Facts processed", last_summary["facts_total"])
+            m3.metric("Metrics mapped", f'{last_summary["mapped"]}/{last_summary["facts_total"]}')
+            m4.metric("Facts flagged", last_summary["flagged"])
+
+            st.markdown("**What the enrichment run did**")
+            st.markdown(
+                f"- Mapped **{last_summary['mapped']}** extracted labels to canonical financial metrics.\n"
+                f"- Normalised **{last_summary['normalized']}** values where the source unit was clear (monetary values are stored in millions).\n"
+                f"- Prepared **{last_summary['inr_ready']}** values with an INR equivalent from INR-denominated source data.\n"
+                f"- Flagged **{last_summary['flagged']}** facts for validation; **{last_summary['fx_pending']}** require historical FX rates before INR comparison.\n"
+                "- Kept the original extracted facts unchanged; enrichment results are stored separately."
+            )
+            st.caption(f'Company status after this run: **{last_summary["status"]}**. Open Validate to inspect flagged facts and their source evidence.')
+
         company_docs = docs[docs["company"] == company]
         st.subheader("Company document status")
         st.dataframe(company_docs[["filename", "reporting_period", "extraction_score", "enrichment_status", "created_at"]],
