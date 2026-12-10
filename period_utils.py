@@ -85,7 +85,7 @@ def period_from_header(header, fallback=None):
     fy = _fy_label(year, month)
     if re.search(r"\b(nine months|9 months|nine-month|9-month)\b", lower):
         return f"9M {fy}"
-    if re.search(r"\b(six months|6 months|half year|half-year|six-month|year to date)\b", lower):
+    if re.search(r"\b(six months|6 months|half year|half-year|six-month|year[- ]to[- ]date)\b", lower):
         elapsed_month = ((month - 4) % 12) + 1
         return f"H1 {fy}" if elapsed_month <= 6 else f"H2 {fy}"
     if re.search(r"\b(year ended|twelve months|12 months|annual)\b", lower):
