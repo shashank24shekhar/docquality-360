@@ -691,7 +691,13 @@ def extract_financial_facts(page_results, tables, reporting_period):
                 if not clean_text(cell) or parse_number(cell) is None:
                     continue
                 header = headers[col_index] if col_index < len(headers) else ""
-                period = period_from_header(header, reporting_period)
+                period_header = header
+                # Cash-flow statements in interim results commonly show
+                # "For the period ended" values, which are cumulative YTD,
+                # not standalone quarterly cash flows.
+                if table_statement == "Cash Flow" and re.search(r"\bperiod ended\b", header, re.I):
+                    period_header = re.sub(r"\bperiod ended\b", "year to date period ended", header, flags=re.I)
+                period = period_from_header(period_header, reporting_period)
                 if period == reporting_period and not header:
                     period = reporting_period
                 evidence = f"{label} | {cell} | Column: {header} | Table unit: {table_unit or 'not detected'}"
@@ -719,6 +725,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
         }.get(unit_token.lower()) if unit_token else None
         page_currency = "INR" if page_unit or re.search(r"\b(inr|rupees|rs\.?)\b|₹", page_context, re.I) else None
         page_scope, page_statement = classify_statement_context(page_context)
+        page_is_cashflow = "cash flow from operating activities" in page_context.lower()
         existing_metric_periods = {(f["metric"], f["period"]) for f in facts if f["page"] == page_no}
 
         # Build period anchors from date-bearing visual header rows. The x-position
@@ -761,7 +768,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
                 duration_re = re.compile(
                     r"\b(three months|3 months|six months|6 months|nine months|9 months|"
                     r"year to date|year-to-date|year ended|twelve months|12 months|"
-                    r"half year|half-year|annual|quarter ended)\b",
+                    r"half year|half-year|annual|quarter ended|period ended)\b",
                     re.I
                 )
                 for candidate in layout_lines:
@@ -773,20 +780,13 @@ def extract_financial_facts(page_results, tables, reporting_period):
                         candidate_x = (min(w["x0"] for w in candidate_words) + max(w["x1"] for w in candidate_words)) / 2
                         duration_candidates.append((abs(candidate_x - date_x), candidate.get("text", "")))
                 nearest_duration = min(duration_candidates, key=lambda item: item[0])[1] if duration_candidates else ""
+                if page_is_cashflow and re.search(r"\bperiod ended\b", nearest_duration, re.I):
+                    nearest_duration = re.sub(r"\bperiod ended\b", "year to date period ended", nearest_duration, flags=re.I)
                 header_context = " ".join([nearest_duration, date_text])
                 detected_period = period_from_header(header_context, None)
                 if detected_period:
                     center = (min(w["x0"] for w in matched_words) + max(w["x1"] for w in matched_words)) / 2
                     period_anchors.append((center, detected_period))
-
-        # Cash-flow statements on this page report year-to-date amounts, not
-        # standalone quarter values. Keep that period semantics explicit.
-        page_is_cashflow = "cash flow from operating activities" in page_context.lower()
-        cashflow_period = None
-        if page_is_cashflow:
-            cashflow_period = period_from_header(page_context, reporting_period)
-            if re.search(r"september\s+30,?\s+2026", page_context, re.I):
-                cashflow_period = "H1 FY27"
 
         balance_section = ""
         for visual_line in layout_lines:
@@ -844,13 +844,11 @@ def extract_financial_facts(page_results, tables, reporting_period):
             if not value_words:
                 continue
             for x_center, token in value_words:
-                if page_is_cashflow and cashflow_period:
-                    period = cashflow_period
-                elif x_center is not None and period_anchors:
+                if x_center is not None and period_anchors:
                     nearest = min(period_anchors, key=lambda anchor: abs(anchor[0] - x_center))
                     period = nearest[1]
                 else:
-                    period = reporting_period if len(value_words) == 1 else None
+                    period = reporting_period if len(value_words) == 1 and not page_is_cashflow else None
                 if period:
                     row_unit = "INR/share" if metric == "EPS" else page_unit
                     row_currency = "INR" if metric == "EPS" else page_currency
