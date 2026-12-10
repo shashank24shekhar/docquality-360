@@ -1405,6 +1405,14 @@ module = st.sidebar.radio(
 st.sidebar.divider()
 st.sidebar.caption("Upload → Identify → Confirm → Extract → Snapshot")
 
+# Persistent Home shortcut on every non-Home workspace.
+if module != "Home":
+    _nav_spacer, _home_action = st.columns([8, 1])
+    with _home_action:
+        if st.button("⌂ Home", key="global_home_button", use_container_width=True):
+            st.session_state["pending_workspace"] = "Home"
+            st.rerun()
+
 if module == "Upload & Extract":
     st.header("Upload & Extract")
     st.write("Upload a PDF. The system examines its filename, embedded metadata, every page of text, scanned page images and table layout before proposing the company and reporting period.")
