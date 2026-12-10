@@ -940,20 +940,24 @@ def fact_value(frame, metric, period):
     # page and may mislabel an otherwise valid table row.
     if rows.empty:
         return None
+    # Scope is an internal tie-breaker only. Prefer consolidated facts;
+    # fall back to Unknown, then Standalone when no consolidated candidate exists.
+    if "statement_scope" in rows.columns:
+        scope = rows["statement_scope"].fillna("Unknown")
+        preferred = next((name for name in ["Consolidated", "Unknown", "Standalone"]
+                          if (scope == name).any()), None)
+        if preferred:
+            rows = rows[scope == preferred].copy()
     rows["confidence_rank"] = rows["confidence"].map({"High": 3, "Medium": 2, "Low": 1}).fillna(0)
     rows["review_rank"] = rows["review_status"].map({"Approved": 3, "Pending review": 2, "Needs review": 0}).fillna(1)
-    rows = rows.sort_values(["review_rank", "confidence_rank", "created_at"], ascending=[False, False, False])
     usable = rows[rows["review_status"] != "Needs review"]
-    if usable.empty:
-        # If the database retains only one distinct candidate for this exact
-        # metric/period, surface it provisionally rather than hiding the whole
-        # period. If multiple distinct candidates remain, keep it unavailable.
-        candidates = pd.to_numeric(rows["numeric_value"], errors="coerce").dropna().unique()
-        if len(candidates) != 1:
-            return None
-        return float(candidates[0])
-    value = pd.to_numeric(usable.iloc[0]["numeric_value"], errors="coerce")
-    return None if pd.isna(value) else float(value)
+    candidate_rows = usable if not usable.empty else rows
+    candidates = pd.to_numeric(candidate_rows["numeric_value"], errors="coerce").dropna().unique()
+    # Never silently choose between different reported values for the same
+    # metric and period, even if one candidate has a higher confidence label.
+    if len(candidates) != 1:
+        return None
+    return float(candidates[0])
 
 
 def company_financial_model(facts):
@@ -1294,43 +1298,14 @@ else:
             st.info("No financial facts have been extracted for this company yet.")
         else:
             facts["created_at"] = facts["document_created_at"].fillna(facts["created_at"])
-            if "statement_scope" in facts.columns:
-                available_scopes = facts["statement_scope"].fillna("Unknown").unique().tolist()
-                options = []
-                if "Consolidated" in available_scopes:
-                    options.append("Consolidated")
-                if "Standalone" in available_scopes:
-                    options.append("Standalone")
-                if "Consolidated" in available_scopes and "Unknown" in available_scopes:
-                    options.append("Consolidated + Unknown (provisional)")
-                if "Unknown" in available_scopes:
-                    options.append("Unknown only")
-                if not options:
-                    options = ["All available"]
-                preferred_scope = ("Consolidated + Unknown (provisional)"
-                                   if "Consolidated + Unknown (provisional)" in options
-                                   else ("Consolidated" if "Consolidated" in options else options[0]))
-                selected_scope = st.selectbox("Statement scope", options,
-                                              index=options.index(preferred_scope))
-                if selected_scope == "Consolidated":
-                    facts = facts[facts["statement_scope"].fillna("Unknown") == "Consolidated"].copy()
-                    st.caption("Showing consolidated facts only.")
-                elif selected_scope == "Standalone":
-                    facts = facts[facts["statement_scope"].fillna("Unknown") == "Standalone"].copy()
-                    st.caption("Showing standalone facts only.")
-                elif selected_scope == "Consolidated + Unknown (provisional)":
-                    facts = facts[facts["statement_scope"].fillna("Unknown").isin(["Consolidated", "Unknown"])].copy()
-                    st.caption("Showing consolidated facts plus unclassified facts provisionally. Verify the scope in detailed evidence.")
-                    st.warning("Some unclassified values are included to improve coverage. Confirm they belong to the consolidated statements before relying on them.")
-                elif selected_scope == "Unknown only":
-                    facts = facts[facts["statement_scope"].fillna("Unknown") == "Unknown"].copy()
-                    st.caption("Showing unclassified facts only; verify scope before relying on them.")
+            # Scope is resolved internally when duplicate candidates exist;
+            # users navigate the snapshot by reporting period instead.
 
             model, periods = company_financial_model(facts)
-            # Headline scorecard must use the latest standalone quarter, not a
-            # cumulative H1 or full-year period that happens to sort later.
+            # Default to the latest quarter with usable headline data, but let
+            # analysts inspect any extracted reporting period, including H1/FY.
             quarter_periods = [p for p in periods if re.match(r"^Q[1-4] FY\d{2}$", p)]
-            latest_period = next(
+            default_period = next(
                 (period for period in quarter_periods if any(
                     model.get(period, {}).get(metric) is not None
                     for metric in ("Revenue", "Profit After Tax", "Profit Before Tax", "EBITDA")
@@ -1340,6 +1315,12 @@ else:
                     for metric in ("Revenue", "Profit After Tax", "Profit Before Tax", "EBITDA")
                 )), periods[0] if periods else None)
             )
+            if periods:
+                period_index = periods.index(default_period) if default_period in periods else 0
+                selected_period = st.selectbox("Reporting period", periods, index=period_index)
+            else:
+                selected_period = None
+            latest_period = selected_period
             latest = model.get(latest_period, {}) if latest_period else {}
             prior_period = comparable_period(latest_period, periods) if latest_period else None
             prior = model.get(prior_period, {}) if prior_period else {}
@@ -1357,7 +1338,30 @@ else:
                     "the snapshot may use it provisionally; unresolved competing candidates remain excluded. Check the detailed evidence before relying on provisional figures."
                 )
             if latest_period:
-                st.caption(f"Latest available period: {latest_period} · YoY comparison: {prior_period or 'not available'}")
+                st.caption(f"Selected reporting period: {latest_period} · Comparable prior-year period: {prior_period or 'not available'}")
+
+            # Period-specific confidence combines extraction confidence, review state,
+            # and coverage of core financial metrics. It is a data-quality signal,
+            # not an assessment of the company's financial health.
+            selected_facts = facts[facts["reporting_period"].apply(canonical_reporting_period) == latest_period].copy() if latest_period else facts.iloc[0:0].copy()
+            core_metrics = ["Revenue", "Profit Before Tax", "Profit After Tax", "Finance Costs"]
+            available_core = sum(1 for metric in core_metrics if model.get(latest_period, {}).get(metric) is not None) if latest_period else 0
+            coverage_score = (available_core / len(core_metrics)) * 100
+            confidence_points = {"High": 100, "Medium": 70, "Low": 40}
+            if not selected_facts.empty:
+                confidence_values = selected_facts["confidence"].map(confidence_points).fillna(40)
+                review_penalty = selected_facts["review_status"].map({"Approved": 1.0, "Pending review": 0.85, "Needs review": 0.55}).fillna(0.7)
+                extraction_score = float((confidence_values * review_penalty).mean())
+                period_confidence = round(0.6 * extraction_score + 0.4 * coverage_score)
+            else:
+                period_confidence = 0
+            confidence_label = ("High" if period_confidence >= 85 else
+                                ("Moderate" if period_confidence >= 65 else "Low"))
+            q1, q2, q3 = st.columns(3)
+            q1.metric("Data confidence", f"{period_confidence}/100", confidence_label)
+            q2.metric("Core metric coverage", f"{available_core}/{len(core_metrics)}")
+            q3.metric("Values needing review", int((selected_facts["review_status"] == "Needs review").sum()) if not selected_facts.empty else 0)
+            st.caption("Confidence reflects extraction labels, review status and availability of revenue, PBT, PAT and finance costs. It measures data reliability, not company performance.")
 
             st.subheader("Financial scorecard")
             revenue = latest.get("Revenue")
@@ -1416,7 +1420,7 @@ else:
                                        "Calculated as reported EBITDA divided by revenue for the same reporting period."))
                 metric_card("PAT Margin", f"{pat_margin:.1f}%" if pat_margin is not None else None,
                             help_text="Calculated from PAT divided by revenue for the same reporting period.")
-            st.caption("Headline values use reviewed facts and, where selected, unclassified facts provisionally. Ratios are calculated only from period-aligned inputs; unavailable inputs are not estimated.")
+            st.caption("Values use the best-supported candidate for the selected period. Consolidated facts are preferred internally; where only unclassified or standalone facts exist, they may be used with a lower confidence score. Ratios are calculated only from period-aligned inputs.")
 
             st.divider()
             st.subheader("Financial health indicators")
@@ -1551,12 +1555,11 @@ else:
                 detail["Period order"] = detail["reporting_period"].apply(period_sort_key)
                 detail = detail.sort_values(["Period order", "metric"], ascending=[False, True])
                 detail_columns = ["metric", "reported_value", "unit", "currency", "reporting_period",
-                                   "statement_scope", "statement_type", "confidence", "review_status", "filename"]
+                                   "confidence", "review_status", "filename"]
                 detail_columns = [col for col in detail_columns if col in detail.columns]
                 show = detail[detail_columns].rename(columns={
                     "metric": "Metric", "reported_value": "Reported value", "unit": "Unit",
                     "currency": "Currency", "reporting_period": "Period",
-                    "statement_scope": "Scope", "statement_type": "Statement",
                     "confidence": "Confidence", "review_status": "Review status",
                     "filename": "Source document"
                 })
