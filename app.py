@@ -425,11 +425,17 @@ def period_candidates(filename, metadata, pages):
                 # Indian results headings often say "three months and six months ended".
                 # The document identity is the standalone quarter; cumulative YTD
                 # periods are assigned later from each table column header.
+                quarter_line = line
+                # Normalize ordinal-quarter + cumulative-period headings. For
+                # document identity, derive the standalone quarter from the
+                # quarter-end date, not the half-year duration in the same heading.
                 quarter_line = re.sub(
-                    r"\bthree months\s+and\s+six months\b", "three months", line, flags=re.I
+                    r"\\b(?:first|1st|second|2nd|third|3rd|fourth|4th)\\s+quarter\\b",
+                    "quarter", quarter_line, flags=re.I
                 )
                 quarter_line = re.sub(
-                    r"\bquarter\s+and\s+half[- ]year\b", "quarter", quarter_line, flags=re.I
+                    r"\\b(?:three months|quarter)\\s+and\\s+(?:six months|half[- ]year)\\b",
+                    "quarter", quarter_line, flags=re.I
                 )
                 detected = indian_period_from_header(quarter_line, None)
                 if detected and re.match(r"Q[1-4]\s+FY", detected):
