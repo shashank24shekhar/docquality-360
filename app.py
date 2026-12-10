@@ -273,21 +273,31 @@ def extract_pdf(data):
                     pass
 
             methods.add(method)
-            # Preserve visual row grouping and horizontal positions for layout-aware parsing.
-            layout_groups = {}
+            # Reconstruct visual rows by baseline, not PyMuPDF block/line IDs.
+            # Financial tables often store each numeric column in a separate PDF
+            # text block; grouping by block ID therefore separates labels from values.
+            positioned_words = []
             for word in page.get_text("words", sort=True) or []:
                 if len(word) >= 8:
-                    key = (int(word[5]), int(word[6]))
-                    layout_groups.setdefault(key, []).append({
+                    positioned_words.append({
                         "text": str(word[4]), "x0": float(word[0]), "x1": float(word[2]),
-                        "y0": float(word[1]), "y1": float(word[3])
+                        "y0": float(word[1]), "y1": float(word[3]),
+                        "yc": (float(word[1]) + float(word[3])) / 2,
                     })
+            positioned_words.sort(key=lambda w: (w["yc"], w["x0"]))
+            layout_groups = []
+            for word in positioned_words:
+                # A 3-point baseline tolerance accommodates font/baseline variance
+                # while keeping adjacent statement rows separate.
+                if not layout_groups or abs(word["yc"] - layout_groups[-1]["yc"]) > 3.0:
+                    layout_groups.append({"yc": word["yc"], "words": [word]})
+                else:
+                    group = layout_groups[-1]
+                    group["words"].append(word)
+                    group["yc"] = sum(w["yc"] for w in group["words"]) / len(group["words"])
             layout_lines = []
-            for key, line_words in sorted(
-                layout_groups.items(),
-                key=lambda item: (min(w["y0"] for w in item[1]), min(w["x0"] for w in item[1]))
-            ):
-                line_words.sort(key=lambda w: w["x0"])
+            for group in layout_groups:
+                line_words = sorted(group["words"], key=lambda w: w["x0"])
                 layout_lines.append({"text": " ".join(w["text"] for w in line_words), "words": line_words})
             page_results.append({
                 "page": page_no, "text": page_text, "method": method, "layout_lines": layout_lines
@@ -847,7 +857,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
                 r"^(?:i|ii|iii|iv|v|vi|vii|viii|ix|x|xi|xii|xiii|xiv|xv|xvi|xvii|xviii|xix|xx)\s+",
                 "", normalized(line_text)
             )
-            if not re.match(r"^(?:revenue|total income|profit|loss|net profit|basic eps|diluted eps|earnings per (?:equity )?share|finance costs|depreciation|total assets|current assets|total equity|total liabilities|current liabilities|borrowings|cash and cash equivalents|net cash|cash generated)", layout_label):
+            if not re.match(r"^(?:revenue|total revenue|total income|profit|loss|net profit|basic eps|diluted eps|earnings per (?:equity )?share|finance costs|depreciation|total assets|current assets|total equity|total liabilities|current liabilities|borrowings|cash and cash equivalents|net cash|cash generated)", layout_label):
                 continue
             raw_tokens = []
             for word in words:
