@@ -98,4 +98,8 @@ def period_from_header(header, fallback=None):
         return f"H1 {fy}" if elapsed_month <= 6 else f"H2 {fy}"
     if re.search(r"\b(year ended|twelve months|12 months|annual)\b", lower):
         return fy
+    # Balance sheets are point-in-time statements. A March 31 "As at" date
+    # belongs to the completed financial year, not a standalone Q4 flow period.
+    if re.search(r"\bas at\b", lower) and month == 3:
+        return fy
     return _quarter_label(year, month)
