@@ -1180,7 +1180,7 @@ def build_enrichment_summary(company, processed, issues):
         "inr_ready": int(summary["inr_ready"] or 0),
         "flagged": int(summary["flagged"] or 0),
         "fx_pending": int(summary["fx_pending"] or 0),
-        "status": "Needs validation" if issues else ("Enriched" if processed else "No financial facts found")
+        "status": "Enriched" if processed else "No financial facts found"
     }
 
 
@@ -1247,7 +1247,7 @@ def enrich_company(company):
                     doc_issues += 1
             conn.execute(
                 "UPDATE documents SET enrichment_status=? WHERE id=?",
-                ("Needs validation" if doc_issues else "Enriched", document["id"])
+                ("Enriched" if facts else "Extracted", document["id"])
             )
     return processed, issues
 
@@ -1455,11 +1455,11 @@ if "pending_workspace_v2" in st.session_state:
     st.session_state["workspace_v2"] = st.session_state.pop("pending_workspace_v2")
 
 module = st.sidebar.radio(
-    "Workspace", ["Upload & Extract", "Company Snapshot", "Enrich & Update", "Validate", "Home"],
+    "Workspace", ["Home", "Upload & Extract", "Enrich & Update", "Validate", "Company Snapshot"],
     key="workspace_v2", index=0
 )
 st.sidebar.divider()
-st.sidebar.caption("Upload → Identify → Confirm → Extract → Snapshot")
+st.sidebar.caption("Workflow: Upload → Enrich → Validate · Snapshot is a separate view")
 
 # Persistent Home shortcut on every non-Home workspace.
 if module != "Home":
@@ -1714,9 +1714,7 @@ elif module == "Home":
         for company_name, group in docs.groupby("company", dropna=True):
             periods = sorted(group["reporting_period"].dropna().unique(), key=period_sort_key, reverse=True)
             statuses = group["enrichment_status"].fillna("Extracted")
-            status = "Needs validation" if (statuses == "Needs validation").any() else (
-                "Enriched" if (statuses == "Enriched").all() else "Extracted"
-            )
+            status = "Enriched" if statuses.isin(["Enriched", "Needs validation"]).all() else "Extracted"
             summary_rows.append({
                 "Company": company_name,
                 "Latest reporting period": periods[0] if periods else "Not identified",
@@ -1726,19 +1724,41 @@ elif module == "Home":
         summary = pd.DataFrame(summary_rows).sort_values("Company")
         st.dataframe(summary, use_container_width=True, hide_index=True)
         company_names = summary["Company"].tolist()
-        chosen_company = st.selectbox("Company actions", company_names, key="home_company")
-        c1, c2, c3 = st.columns(3)
-        if c1.button("View Company Snapshot", use_container_width=True):
-            st.session_state["snapshot_company"] = chosen_company
-            st.session_state["pending_workspace_v2"] = "Company Snapshot"
-            st.rerun()
-        if c2.button("Enrich & Update", use_container_width=True):
-            st.session_state["enrich_company"] = chosen_company
-            st.session_state["pending_workspace_v2"] = "Enrich & Update"
-            st.rerun()
-        if c3.button("Upload document", use_container_width=True):
-            st.session_state["pending_workspace_v2"] = "Upload & Extract"
-            st.rerun()
+        chosen_company = st.selectbox("Company for workflow actions", company_names, key="home_company")
+
+        st.subheader("Document processing workflow")
+        st.caption("Complete these steps in order. Validation is read-only and does not change enrichment status.")
+        step1, step2, step3 = st.columns(3)
+        with step1:
+            st.markdown("**1 · Upload & Extract**")
+            st.caption("Add a financial document and extract its source facts.")
+            if st.button("Upload & Extract", key="home_upload_action", use_container_width=True, type="primary"):
+                st.session_state["pending_workspace_v2"] = "Upload & Extract"
+                st.rerun()
+        with step2:
+            st.markdown("**2 · Enrich Company Data**")
+            st.caption("Map metrics and normalise values for the selected company.")
+            if st.button("Enrich Company Data", key="home_enrich_action", use_container_width=True):
+                st.session_state["enrich_company"] = chosen_company
+                st.session_state["pending_workspace_v2"] = "Enrich & Update"
+                st.rerun()
+        with step3:
+            st.markdown("**3 · Validate Data**")
+            st.caption("Inspect exceptions and source evidence. Read-only.")
+            if st.button("Validate Data", key="home_validate_action", use_container_width=True):
+                st.session_state["pending_workspace_v2"] = "Validate"
+                st.rerun()
+
+        st.divider()
+        st.subheader("Company insights")
+        snapshot_col, snapshot_note = st.columns([1, 3])
+        with snapshot_col:
+            if st.button("View Company Snapshot", key="home_snapshot_view", use_container_width=True):
+                st.session_state["snapshot_company"] = chosen_company
+                st.session_state["pending_workspace_v2"] = "Company Snapshot"
+                st.rerun()
+        with snapshot_note:
+            st.caption("A separate read view of consolidated financial performance, trends and company metrics.")
 
     with st.expander("Document management · delete or reset test data"):
         st.caption("Your existing repository is protected. Destructive actions require the administrator password.")
@@ -1934,7 +1954,29 @@ elif module == "Enrich & Update":
         if default_company not in companies:
             default_company = companies[0]
         company = st.selectbox("Company", companies, index=companies.index(default_company))
-        if st.button("Enrich & Update Company Snapshot", type="primary", use_container_width=True):
+        with db() as conn:
+            company_doc_count = conn.execute(
+                "SELECT COUNT(*) FROM documents WHERE company=?", (company,)
+            ).fetchone()[0]
+            company_fact_count = conn.execute(
+                """SELECT COUNT(*) FROM financial_facts f
+                   JOIN documents d ON d.id=f.document_id WHERE d.company=?""", (company,)
+            ).fetchone()[0]
+            company_enriched_count = conn.execute(
+                """SELECT COUNT(*) FROM enriched_financial_facts e
+                   JOIN financial_facts f ON f.id=e.raw_fact_id
+                   JOIN documents d ON d.id=f.document_id WHERE d.company=?""", (company,)
+            ).fetchone()[0]
+        already_enriched = (
+            company_doc_count > 0 and company_fact_count > 0
+            and company_fact_count == company_enriched_count
+        )
+        if already_enriched:
+            st.success("Already Enriched — all currently extracted facts for this company have an enrichment record.")
+        if st.button(
+            "Already Enriched" if already_enriched else "Enrich & Update Company Snapshot",
+            type="primary", use_container_width=True, disabled=already_enriched
+        ):
             processed, issues = enrich_company(company)
             st.session_state["last_enrichment_summary"] = build_enrichment_summary(company, processed, issues)
             st.rerun()
@@ -1945,8 +1987,6 @@ elif module == "Enrich & Update":
             st.subheader("Enrichment summary")
             if last_summary["status"] == "Enriched":
                 st.success("Enrichment completed. The company data is updated and no validation exceptions were detected by the current rules.")
-            elif last_summary["status"] == "Needs validation":
-                st.warning("Enrichment completed with exceptions. Review the flagged facts in the Validate module before relying on the updated snapshot.")
             else:
                 st.info("No financial facts were available to enrich for this company.")
 
@@ -1964,11 +2004,13 @@ elif module == "Enrich & Update":
                 f"- Flagged **{last_summary['flagged']}** facts for validation; **{last_summary['fx_pending']}** require historical FX rates before INR comparison.\n"
                 "- Kept the original extracted facts unchanged; enrichment results are stored separately."
             )
-            st.caption(f'Company status after this run: **{last_summary["status"]}**. Open Validate to inspect flagged facts and their source evidence.')
+            st.caption(f'Company enrichment status: **{last_summary["status"]}**. Validation findings are separate; open Validate to inspect flagged facts and their source evidence.')
 
         company_docs = docs[docs["company"] == company]
         st.subheader("Company document status")
-        st.dataframe(company_docs[["filename", "reporting_period", "extraction_score", "enrichment_status", "created_at"]],
+        company_docs_view = company_docs[["filename", "reporting_period", "extraction_score", "enrichment_status", "created_at"]].copy()
+        company_docs_view["enrichment_status"] = company_docs_view["enrichment_status"].replace({"Needs validation": "Enriched"})
+        st.dataframe(company_docs_view,
                      use_container_width=True, hide_index=True)
         st.caption("Historical FX is never guessed. Non-INR values and unclear source units remain flagged until reliable period-specific data is available.")
 
@@ -2052,14 +2094,14 @@ else:
 
         st.subheader("Document enrichment status")
         status_view = docs[["filename", "reporting_period", "doc_type", "enrichment_status", "created_at"]].copy()
-        status_view["enrichment_status"] = status_view["enrichment_status"].fillna("Extracted")
+        status_view["enrichment_status"] = status_view["enrichment_status"].fillna("Extracted").replace({"Needs validation": "Enriched"})
         status_view = status_view.rename(columns={
             "filename": "Document", "reporting_period": "Reporting period",
             "doc_type": "Document type", "enrichment_status": "Data status",
             "created_at": "Last updated"
         })
         st.dataframe(status_view, use_container_width=True, hide_index=True)
-        st.caption("Extracted = source facts are available but have not completed enrichment. Enriched = automated mapping and normalisation completed without outstanding flags. Needs validation = enrichment ran, but exceptions remain to be checked.")
+        st.caption("Extracted = source facts are available but have not completed enrichment. Enriched = automated mapping and normalisation completed. Validation findings and exceptions are shown separately in the Validate module.")
 
         if facts.empty:
             st.info("No financial facts have been extracted for this company yet.")
