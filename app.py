@@ -454,7 +454,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
         if not rows:
             continue
         page = table.get("page", 1)
-        header_rows = rows[:min(3, len(rows))]
+        header_rows = rows[:1] if any("period ended" in clean_text(c).lower() or "three months" in clean_text(c).lower() or "as at" in clean_text(c).lower() for c in (rows[0] if rows else [])) else rows[:min(3, len(rows))]
         width = max((len(r) for r in rows), default=0)
         headers = []
         for col in range(width):
@@ -466,7 +466,16 @@ def extract_financial_facts(page_results, tables, reporting_period):
         table_unit = "Crores" if re.search(r"\b(rs\.?\s*in\s*crores?|in\s*crores?)\b", unit_context, re.I) else None
         table_currency = "INR" if table_unit or re.search(r"\b(inr|rupees|rs\.?)\b", unit_context, re.I) else None
 
-        for row_index, row in enumerate(rows):
+        expanded_rows = []
+        for original_row in rows:
+            if len(original_row) > 1 and any("\n" in str(cell or "") for cell in original_row):
+                split_cells = [str(cell or "").splitlines() for cell in original_row]
+                height = max(len(cell_lines) for cell_lines in split_cells)
+                for line_index in range(height):
+                    expanded_rows.append([cell_lines[line_index].strip() if line_index < len(cell_lines) else "" for cell_lines in split_cells])
+            else:
+                expanded_rows.append(original_row)
+        for row_index, row in enumerate(expanded_rows):
             if not row:
                 continue
             label = clean_text(row[0])
