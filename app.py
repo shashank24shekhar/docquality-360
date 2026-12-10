@@ -932,7 +932,7 @@ def period_sort_key(value):
 
 
 def fact_value(frame, metric, period):
-    """Return one reviewed numeric fact for an exact metric/period pair."""
+    """Return the best statement-aligned fact for an exact metric/period pair."""
     rows = frame[(frame["metric"] == metric) &
                  (frame["reporting_period"] == period)].copy()
     statement_map = {
@@ -1357,6 +1357,7 @@ else:
                 revenue_delta = (revenue / prior_revenue - 1) * 100
             pat = latest.get("Profit After Tax")
             ebitda_margin = latest.get("EBITDA Margin (derived)")
+            ebitda_margin_is_derived = ebitda_margin is not None
             if ebitda_margin is None:
                 ebitda_margin = latest.get("EBITDA Margin")
             pat_margin = latest.get("PAT Margin (derived)")
@@ -1398,8 +1399,11 @@ else:
                             "Year-over-year comparison uses the same fiscal quarter or full financial year.")
                 metric_card("Profit After Tax", display_amount(pat, pat_unit, pat_currency))
             with col2:
-                metric_card("EBITDA Margin", f"{ebitda_margin:.1f}%" if ebitda_margin is not None else None,
-                            help_text="Calculated only when EBITDA and revenue exist for the same reporting period.")
+                metric_card("EBITDA Margin (derived)" if ebitda_margin_is_derived else "EBITDA Margin",
+                            f"{ebitda_margin:.1f}%" if ebitda_margin is not None else None,
+                            help_text=("Derived as PBT + finance costs + depreciation/amortisation, divided by revenue; all inputs must share the same period."
+                                       if ebitda_margin_is_derived else
+                                       "Uses reported EBITDA and revenue for the same reporting period."))
                 metric_card("PAT Margin", f"{pat_margin:.1f}%" if pat_margin is not None else None,
                             help_text="Calculated from PAT divided by revenue for the same reporting period.")
             st.caption("Headline values use reviewed facts only. Ratios are calculated only from period-aligned inputs; unavailable inputs are not estimated.")
