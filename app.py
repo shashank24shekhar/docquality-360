@@ -721,9 +721,20 @@ def extract_financial_facts(page_results, tables, reporting_period):
             if re.search(r"september\s+30,?\s+2026", page_context, re.I):
                 cashflow_period = "H1 FY27"
 
+        balance_section = ""
         for visual_line in layout_lines:
             line_text = clean_text(visual_line.get("text", ""))
+            normalized_line = normalized(line_text)
+            if "non current liabilities" in normalized_line or "non current liabilities" in normalized_line.replace("-", " "):
+                balance_section = "noncurrent"
+            elif "current liabilities" in normalized_line and "non current liabilities" not in normalized_line:
+                balance_section = "current"
             metric = metric_for(line_text)
+            if metric == "Borrowings":
+                if balance_section == "noncurrent":
+                    metric = "Non-current Borrowings"
+                elif balance_section == "current":
+                    metric = "Current Borrowings"
             if not metric:
                 continue
             words = sorted(visual_line.get("words", []), key=lambda w: w.get("x0", 0))
