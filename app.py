@@ -1991,7 +1991,7 @@ elif module == "Enrich & Update":
             st.divider()
             st.subheader("Enrichment summary")
             if last_summary["status"] == "Enriched":
-                st.success("Enrichment completed. The company data is updated and no validation exceptions were detected by the current rules.")
+                st.success("Enrichment completed. Company data is updated. Any exceptions are listed separately for review in Validate.")
             else:
                 st.info("No financial facts were available to enrich for this company.")
 
