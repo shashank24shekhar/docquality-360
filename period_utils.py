@@ -12,7 +12,7 @@ _MONTHS = (
     "nov(?:ember)?|dec(?:ember)?"
 )
 _DATE_RE = re.compile(
-    rf"(?P<month_first>\b(?:{_MONTHS})\s+\d{{1,2}},?\s+20\d{{2}}\b)|"
+    rf"(?P<month_first>\b(?:{_MONTHS})\s+\d{{1,2}},?\s*20\d{{2}}\b)|"
     rf"(?P<day_first>\b\d{{1,2}}\s+(?:{_MONTHS})[,\s]+20\d{{2}}\b)|"
     r"(?P<numeric>\b\d{1,2}[./-]\d{1,2}[./-]20\d{2}\b)",
     re.I,
