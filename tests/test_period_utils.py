@@ -57,6 +57,14 @@ class IndianFinancialYearPeriodTests(unittest.TestCase):
             period_from_header("Year to date figures for current period ended March 31, 2027"),
             "FY27",
         )
+        self.assertEqual(
+            period_from_header("year to date for the period ended September 30, 2026"),
+            "H1 FY27",
+        )
+        self.assertEqual(
+            period_from_header("year to date for the period ended September 30, 2025"),
+            "H1 FY26",
+        )
 
     def test_day_first_dates(self):
         self.assertEqual(period_from_header("Three months ended 30 September 2026"), "Q2 FY27")
