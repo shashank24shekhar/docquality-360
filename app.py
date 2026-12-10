@@ -465,8 +465,8 @@ def parse_number(value):
     raw = clean_text(value).replace(",", "").replace("₹", "").replace("$", "")
     # Indian financial PDFs often use spaces as thousands separators:
     # "2 617.06" means 2617.06, not 2.00.
-    raw = re.sub(r"(?<=\\d)\\s+(?=\\d)", "", raw)
-    match = re.search(r"\\(?-?\\d+(?:\\.\\d+)?\\)?", raw)
+    raw = re.sub(r"(?<=\d)\s+(?=\d)", "", raw)
+    match = re.search(r"\(?-?\d+(?:\.\d+)?\)?", raw)
     if not match:
         return None
     return float(match.group(0).replace("(", "-").replace(")", ""))
