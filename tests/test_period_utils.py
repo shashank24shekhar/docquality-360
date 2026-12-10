@@ -30,6 +30,7 @@ class IndianFinancialYearPeriodTests(unittest.TestCase):
         self.assertEqual(period_from_header("Quarter ended 30.09.2026"), "Q2 FY27")
         self.assertEqual(period_from_header("Quarter ended 30.09.2025"), "Q2 FY26")
         self.assertEqual(period_from_header("Half year ended 30.09.2026"), "H1 FY27")
+        self.assertEqual(period_from_header("Half Year ended 30.09.2025"), "H1 FY26")
         self.assertEqual(period_from_header("Year ended 31.03.2026"), "FY26")
 
     def test_fallback_and_old_comparatives(self):
