@@ -493,7 +493,8 @@ def period_candidates(filename, metadata, pages):
     # A statement heading on the opening pages is more authoritative than a
     # filename, which may be stale or incorrectly named (e.g. Q2FY26 vs Sep-2026).
     sources = [
-        ("Filename", Path(filename).stem, 15),
+        # Recognise compact identity tokens such as Q2FY27 in filenames.
+        ("Filename", Path(filename).stem, 180),
         ("PDF metadata", " ".join(str(metadata.get(k) or "") for k in ["title", "subject", "keywords"]), 20),
         ("Document text", "\n".join(p["text"] for p in pages[:3]), 10),
     ]
@@ -526,7 +527,7 @@ def period_candidates(filename, metadata, pages):
                     })
     patterns = [
         (r"\bFY\s*(20\d{2})\s*[-/]?\s*Q\s*([1-4])\b", "fyq"),
-        (r"\bQ\s*([1-4])\s*[-/]?\s*FY\s*(20\d{2})\b", "qfy"),
+        (r"\bQ\s*([1-4])\s*[-/]?\s*FY\s*(\d{2,4})\b", "qfy"),
         (r"\bFY\s*(20\d{2})\s*[-/]\s*(\d{2,4})\b", "fy_range"),
         (r"\bFY\s*(20\d{2})\b", "fy"),
         (r"\bFY\s*(\d{2})\s*[-/]?\s*Q\s*([1-4])\b", "short_fyq"),
@@ -546,7 +547,7 @@ def period_candidates(filename, metadata, pages):
                 if kind == "fyq":
                     label = f"FY{g[0][-2:]} Q{g[1]}"
                 elif kind == "qfy":
-                    label = f"FY{g[1][-2:]} Q{g[0]}"
+                    label = f"Q{g[0]} FY{str(int(g[1]) % 100).zfill(2)}"
                 elif kind == "short_fyq":
                     label = f"FY{g[0]} Q{g[1]}"
                 elif kind == "fy":
@@ -1569,9 +1570,24 @@ if module == "Upload & Extract":
                     key=f"company_{item['scan_key']}", help="Edit the detected company or enter a new company name."
                 )
                 period_options = [x["period"] for x in item["period_candidates"]]
+                filename_periods = [
+                    candidate for candidate in item["period_candidates"]
+                    if "Filename" in candidate.get("sources", [])
+                ]
+                body_periods = [
+                    candidate for candidate in item["period_candidates"]
+                    if any(source in candidate.get("sources", []) for source in ["Opening statement heading", "Document text"])
+                ]
+                filename_period = filename_periods[0]["period"] if filename_periods else None
+                body_period = body_periods[0]["period"] if body_periods else None
+                if filename_period and body_period and filename_period != body_period:
+                    st.warning(
+                        f"Reporting-period conflict: filename indicates **{filename_period}**, "
+                        f"while PDF content suggests **{body_period}**. Verify the results heading before committing."
+                    )
                 period_value = right.text_input(
                     "Reporting period — confirm carefully", value=item["suggested_period"],
-                    key=f"period_{item['scan_key']}", help="Examples: FY26 Q3, FY 2026, FY27 Q1."
+                    key=f"period_{item['scan_key']}", help="Examples: Q2FY27, Q2 FY27, FY27 Q2."
                 )
                 fiscal_year = ""
                 quarter = ""
