@@ -463,13 +463,13 @@ def detect_doc_type(filename, text):
 
 def parse_number(value):
     raw = clean_text(value).replace(",", "").replace("₹", "").replace("$", "")
-    match = re.search(r"\(?-?\d+(?:\.\d+)?\)?", raw)
+    # Indian financial PDFs often use spaces as thousands separators:
+    # "2 617.06" means 2617.06, not 2.00.
+    raw = re.sub(r"(?<=\\d)\\s+(?=\\d)", "", raw)
+    match = re.search(r"\\(?-?\\d+(?:\\.\\d+)?\\)?", raw)
     if not match:
         return None
-    number = float(match.group(0).replace("(", "-").replace(")", ""))
-    if "%" in raw:
-        return number
-    return number
+    return float(match.group(0).replace("(", "-").replace(")", ""))
 
 
 def extract_financial_facts(page_results, tables, reporting_period):
@@ -672,14 +672,41 @@ def extract_financial_facts(page_results, tables, reporting_period):
         # lets us associate comparative values with the correct date column.
         period_anchors = []
         for visual_line in layout_lines:
-            line_text = clean_text(visual_line.get("text", ""))
-            detected_period = period_from_header(line_text, None)
-            if detected_period:
-                words = visual_line.get("words", [])
-                if words:
-                    left = min(w["x0"] for w in words)
-                    right = max(w["x1"] for w in words)
-                    period_anchors.append(((left + right) / 2, detected_period))
+            words = sorted(visual_line.get("words", []), key=lambda w: w["x0"])
+            if not words:
+                continue
+            # Give every date in a multi-date header its own horizontal anchor.
+            pieces, spans, cursor = [], [], 0
+            for word in words:
+                token = clean_text(word.get("text", ""))
+                if not token:
+                    continue
+                if pieces:
+                    cursor += 1
+                start, end = cursor, cursor + len(token)
+                pieces.append(token)
+                spans.append((start, end, word))
+                cursor = end
+            joined = " ".join(pieces)
+            date_pattern = re.compile(
+                r"\\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+                r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|"
+                r"Dec(?:ember)?)\\s+\\d{1,2},?\\s+20\\d{2}\\b", re.I
+            )
+            for date_match in date_pattern.finditer(joined):
+                matched_words = [w for start, end, w in spans
+                                 if start < date_match.end() and end > date_match.start()]
+                if not matched_words:
+                    continue
+                date_text = date_match.group(0)
+                detected_period = period_from_header(date_text, None)
+                if re.search(r"\\bMar(?:ch)?\\s+31,?\\s+20\\d{2}\\b", date_text, re.I):
+                    year_match = re.search(r"20\\d{2}", date_text)
+                    if year_match:
+                        detected_period = f"FY{year_match.group(0)[-2:]}"
+                if detected_period:
+                    center = (min(w["x0"] for w in matched_words) + max(w["x1"] for w in matched_words)) / 2
+                    period_anchors.append((center, detected_period))
 
         for visual_line in layout_lines:
             line_text = clean_text(visual_line.get("text", ""))
@@ -1253,18 +1280,30 @@ else:
                              if m in facts["metric"].unique()]
             if trend_options:
                 selected_metric = st.selectbox("Financial metric", trend_options)
-                chart_rows = []
-                for period in sorted(periods, key=period_sort_key):
-                    value = model.get(period, {}).get(selected_metric)
-                    if value is not None:
-                        chart_rows.append({"Period": period, "Value": value})
-                if chart_rows:
-                    chart_df = pd.DataFrame(chart_rows)
+                # Use a consistent quarter-by-quarter axis. Cumulative H1/FY
+                # values are not comparable with single-quarter values.
+                quarterly_axis = ["Q2 FY26", "Q3 FY26", "Q4 FY26", "Q1 FY27"]
+                chart_rows = [
+                    {"Period": period, "Value": model.get(period, {}).get(selected_metric)}
+                    for period in quarterly_axis
+                ]
+                chart_df = pd.DataFrame(chart_rows)
+                if chart_df["Value"].notna().any():
                     fig = px.line(chart_df, x="Period", y="Value", markers=True,
-                                  title=f"{selected_metric} over reported periods")
+                                  title=f"{selected_metric} · quarterly trend",
+                                  category_orders={"Period": quarterly_axis})
+                    fig.update_xaxes(categoryorder="array", categoryarray=quarterly_axis)
+                    fig.update_traces(connectgaps=False)
                     st.plotly_chart(fig, use_container_width=True)
+                    missing_quarters = chart_df.loc[chart_df["Value"].isna(), "Period"].tolist()
+                    if missing_quarters:
+                        st.caption(
+                            "No standalone quarterly value in the uploaded documents for "
+                            + ", ".join(missing_quarters)
+                            + ". Cumulative H1/FY figures are intentionally excluded; upload those quarter results to fill the gaps."
+                        )
                 else:
-                    st.info("No reviewed values are available for this metric.")
+                    st.info("No reviewed quarterly values are available for this metric.")
             else:
                 st.info("No trend-ready financial metrics are available yet.")
 
