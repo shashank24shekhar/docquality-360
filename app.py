@@ -2054,7 +2054,6 @@ elif module == "Validate":
         review_needed = (
             visible["validation_flags"].str.contains("Needs validation|Not enriched|Unmapped|FX rate|scale not explicit|currency not identified", case=False, regex=True)
             | visible["confidence"].fillna("Low").str.lower().eq("low")
-            | visible["review_status"].fillna("").str.lower().eq("needs review")
         )
         st.metric("Facts requiring validation", int(review_needed.sum()))
         columns = ["company", "filename", "document_period", "business_segment", "extracted_metric", "canonical_metric",
