@@ -131,6 +131,7 @@ def init_db():
                 review_status TEXT DEFAULT 'Pending review',
                 statement_scope TEXT DEFAULT 'Unknown',
                 statement_type TEXT DEFAULT 'Other',
+                business_segment TEXT DEFAULT 'Unknown',
                 created_at TEXT,
                 FOREIGN KEY(document_id) REFERENCES documents(id)
             )
@@ -152,6 +153,7 @@ def init_db():
         for column, column_type in {
             "statement_scope": "TEXT DEFAULT 'Unknown'",
             "statement_type": "TEXT DEFAULT 'Other'",
+            "business_segment": "TEXT DEFAULT 'Unknown'",
         }.items():
             if column not in fact_columns:
                 conn.execute(f"ALTER TABLE financial_facts ADD COLUMN {column} {column_type}")
@@ -642,7 +644,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
         return scope, statement
 
     def add(metric, value, page, evidence, confidence, period, unit=None, currency=None,
-            statement_scope="Unknown", statement_type="Other"):
+            statement_scope="Unknown", statement_type="Other", business_segment="Unknown"):
         raw = clean_text(value)
         numeric = parse_number(raw)
         if numeric is None:
@@ -651,10 +653,10 @@ def extract_financial_facts(page_results, tables, reporting_period):
         inferred_currency = currency or ("INR" if re.search(r"\b(rs\.?|inr|₹)\b", ev, re.I) else None)
         inferred_unit = unit or ("Crores" if re.search(r"\b(rs\.?\s*in\s*crores?|in\s*crores?)\b", ev, re.I) else None)
         canonical_period = canonical_reporting_period(period or reporting_period)
-        key = (metric, canonical_period, statement_scope, statement_type)
+        key = (metric, canonical_period, statement_scope, statement_type, business_segment)
         if key in seen:
             existing = next((item for item in facts
-                             if (item["metric"], item["period"], item.get("statement_scope", "Unknown"), item.get("statement_type", "Other")) == key), None)
+                             if (item["metric"], item["period"], item.get("statement_scope", "Unknown"), item.get("statement_type", "Other"), item.get("business_segment", "Unknown")) == key), None)
             if existing and abs(existing["numeric_value"] - numeric) > 0.000001:
                 # Coordinate-aware row reconstruction is more reliable than a
                 # flattened table when column headers span multiple rows.
@@ -680,6 +682,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
             "period": canonical_period, "page": page,
             "evidence": ev[:600], "confidence": confidence,
             "statement_scope": statement_scope, "statement_type": statement_type,
+            "business_segment": business_segment,
             "review_status": "Pending review",
         })
 
@@ -835,6 +838,15 @@ def extract_financial_facts(page_results, tables, reporting_period):
         }.get(unit_token.lower()) if unit_token else None
         page_currency = "INR" if page_unit or re.search(r"\b(inr|rupees|rs\.?)\b|₹", page_context, re.I) else None
         page_scope, page_statement = classify_statement_context(page_context)
+        page_norm = normalized(page_context)
+        if "ibuprofen business" in page_norm:
+            page_segment = "Ibuprofen"
+        elif "base business" in page_norm or "base revenue" in page_norm:
+            page_segment = "Base Business"
+        elif "overall performance" in page_norm or "overall business" in page_norm:
+            page_segment = "Overall"
+        else:
+            page_segment = "Unknown"
         page_is_cashflow = "cash flow from operating activities" in page_context.lower()
         existing_metric_periods = {(f["metric"], f["period"]) for f in facts if f["page"] == page_no}
 
@@ -939,7 +951,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
                 r"^(?:i|ii|iii|iv|v|vi|vii|viii|ix|x|xi|xii|xiii|xiv|xv|xvi|xvii|xviii|xix|xx)\s+",
                 "", normalized(line_text)
             )
-            if not re.match(r"^(?:revenue|total revenue|total income|profit|loss|net profit|basic eps|diluted eps|earnings per (?:equity )?share|finance costs|depreciation|total assets|current assets|total equity|total liabilities|current liabilities|borrowings|cash and cash equivalents|net cash|cash generated)", layout_label):
+            if not re.match(r"^(?:revenue|total revenue|total income|gross margin|gross margins|ebitda|ebitda margin|ebitda margins|profit|loss|net profit|basic eps|diluted eps|earnings per (?:equity )?share|finance costs|depreciation|total assets|current assets|total equity|total liabilities|current liabilities|borrowings|cash and cash equivalents|net cash|cash generated)", layout_label):
                 continue
             raw_tokens = []
             for word in words:
@@ -997,20 +1009,29 @@ def extract_financial_facts(page_results, tables, reporting_period):
                     row_currency = "INR" if metric == "EPS" else page_currency
                     add(metric, token, page_no, "Layout row: " + line_text,
                         "Medium" if period_anchors else "Low",
-                        period, row_unit, row_currency, page_scope, page_statement)
+                        period, row_unit, row_currency, page_scope, page_statement, page_segment)
 
     return facts
 
 
 def extraction_score(company, period, pages, text, tables, facts):
+    """Measure core-metric coverage, not merely whether one fact was found."""
+    expected = {"Revenue", "EBITDA", "Profit After Tax", "EPS", "Gross Margin"}
+    found = {str(f.get("metric") or "") for f in facts}
+    matched = expected & found
     parts = {
-        "Company identified": 30 if company else 0,
-        "Reporting period identified": 30 if period else 0,
-        "Readable content": 20 if len(text.strip()) >= 500 else (10 if text.strip() else 0),
+        "Company identified": 15 if company else 0,
+        "Reporting period identified": 15 if period else 0,
+        "Readable content": 15 if len(text.strip()) >= 500 else (5 if text.strip() else 0),
         "Layout / tables captured": 10 if tables else 0,
-        "Financial candidates found": 10 if facts else 0,
+        "Core metric coverage": round(45 * len(matched) / len(expected)),
     }
-    return min(100, sum(parts.values())), parts
+    return min(100, sum(parts.values())), {
+        **parts, "Expected core metrics": len(expected),
+        "Core metrics found": len(matched),
+        "Core coverage percent": round(100 * len(matched) / len(expected)),
+        "Missing core metrics": sorted(expected - found),
+    }
 
 
 def save_document(upload, analysis, company, fiscal_year, quarter, reporting_period, doc_type):
@@ -1044,14 +1065,15 @@ def save_document(upload, analysis, company, fiscal_year, quarter, reporting_per
                 INSERT INTO financial_facts (
                     document_id, company, metric, reported_value, numeric_value,
                     unit, currency, reporting_period, page_number, evidence,
-                    confidence, review_status, statement_scope, statement_type, created_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    confidence, review_status, statement_scope, statement_type, business_segment, created_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """, (
                 doc_id, company, fact["metric"], fact["reported_value"],
                 fact["numeric_value"], fact["unit"], fact["currency"],
                 fact.get("period") or reporting_period, fact["page"], fact["evidence"],
                 fact["confidence"], fact.get("review_status", "Pending review"),
                 fact.get("statement_scope", "Unknown"), fact.get("statement_type", "Other"),
+                fact.get("business_segment", "Unknown"),
                 datetime.now().isoformat(timespec="seconds")
             ))
         return int(doc_id), False
