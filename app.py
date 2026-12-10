@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -67,6 +68,17 @@ DOC_TYPES = [
     "Earnings Transcript", "Press Release", "Financial Statements",
     "Other / Not sure",
 ]
+
+
+def configured_admin_delete_password():
+    """Read the destructive-action password from deployment secrets, never source code."""
+    try:
+        value = st.secrets.get("ADMIN_DELETE_PASSWORD")
+        if value:
+            return str(value)
+    except Exception:
+        pass
+    return os.environ.get("ADMIN_DELETE_PASSWORD", "")
 
 
 def db():
@@ -1604,14 +1616,22 @@ elif module == "Home":
             st.rerun()
 
     with st.expander("Document management · delete or reset test data"):
-        st.caption("Permanent deletion removes uploaded PDFs, extracted facts and enriched records.")
+        st.caption("Your existing repository is protected. Destructive actions require the administrator password.")
+        configured_password = configured_admin_delete_password()
+        admin_password = st.text_input("Administrator password", type="password", key="admin_delete_password")
+        admin_delete_authorized = bool(configured_password) and admin_password == configured_password
+        if not configured_password:
+            st.error("Deletion is locked because ADMIN_DELETE_PASSWORD is not configured in application secrets.")
+        elif admin_password and not admin_delete_authorized:
+            st.warning("Administrator password is incorrect.")
+
         if not docs.empty:
             selected_id = st.selectbox(
                 "Select a document to delete", docs["id"].tolist(),
                 format_func=lambda x: f"#{x} · {docs.loc[docs.id == x, 'filename'].iloc[0]}"
             )
             confirm_one = st.checkbox("Confirm permanent deletion of this document.", key="home_confirm_delete_one")
-            if st.button("Delete selected document", disabled=not confirm_one):
+            if st.button("Delete selected document", disabled=not (confirm_one and admin_delete_authorized)):
                 with db() as conn:
                     row = conn.execute("SELECT stored_path FROM documents WHERE id=?", (int(selected_id),)).fetchone()
                     conn.execute("DELETE FROM enriched_financial_facts WHERE raw_fact_id IN (SELECT id FROM financial_facts WHERE document_id=?)", (int(selected_id),))
@@ -1628,7 +1648,7 @@ elif module == "Home":
                 format_func=lambda x: f"#{x} · {docs.loc[docs.id == x, 'filename'].iloc[0]}"
             )
             confirm_bulk = st.checkbox("Confirm permanent deletion of selected documents.", key="home_confirm_bulk_delete")
-            if st.button("Delete selected documents", disabled=not (bulk_ids and confirm_bulk)):
+            if st.button("Delete selected documents", disabled=not (bulk_ids and confirm_bulk and admin_delete_authorized)):
                 with db() as conn:
                     placeholders = ",".join("?" for _ in bulk_ids)
                     params = tuple(int(x) for x in bulk_ids)
@@ -1646,7 +1666,7 @@ elif module == "Home":
         st.divider()
         confirm_all = st.checkbox("I understand this permanently deletes ALL documents and extracted data.", key="home_confirm_delete_all")
         typed = st.text_input("Type DELETE ALL to reset the workspace")
-        if st.button("Reset document repository", type="primary", disabled=not (confirm_all and typed == "DELETE ALL")):
+        if st.button("Reset document repository", type="primary", disabled=not (confirm_all and typed == "DELETE ALL" and admin_delete_authorized)):
             with db() as conn:
                 paths = conn.execute("SELECT stored_path FROM documents").fetchall()
                 conn.execute("DELETE FROM enriched_financial_facts")
