@@ -880,8 +880,32 @@ def extract_financial_facts(page_results, tables, reporting_period):
                     index += 1
             if not value_words:
                 continue
-            for x_center, token in value_words:
-                if x_center is not None and period_anchors:
+            # Standard Indian quarterly-results P&L tables commonly contain six
+            # value columns: current quarter, previous quarter, comparable prior-year
+            # quarter, current YTD, prior-year YTD, and previous FY. Coordinate
+            # anchors can collapse multi-row headers to a bare date and incorrectly
+            # label quarter values as FY27/FY26. For this well-defined six-column
+            # layout, preserve the column order and derive the period sequence from
+            # the document's confirmed quarter.
+            six_column_periods = None
+            period_match = re.fullmatch(r"Q([1-4])\\s+FY(\\d{2})", str(reporting_period or "").strip(), re.I)
+            if len(value_words) == 6 and period_match and not page_is_cashflow:
+                quarter_num, fy_num = int(period_match.group(1)), int(period_match.group(2))
+                prior_fy = f"FY{(fy_num - 1) % 100:02d}"
+                prior_quarter = f"Q{quarter_num - 1} FY{fy_num:02d}" if quarter_num > 1 else None
+                prior_year_quarter = f"Q{quarter_num} {prior_fy}"
+                ytd_label = {1: "Q1", 2: "H1", 3: "9M", 4: "FY"}[quarter_num]
+                prior_ytd_label = {1: "Q1", 2: "H1", 3: "9M", 4: "FY"}[quarter_num]
+                current_ytd = f"{ytd_label} FY{fy_num:02d}"
+                prior_ytd = f"{prior_ytd_label} {prior_fy}"
+                six_column_periods = [
+                    reporting_period, prior_quarter or reporting_period,
+                    prior_year_quarter, current_ytd, prior_ytd, prior_fy
+                ]
+            for value_index, (x_center, token) in enumerate(value_words):
+                if six_column_periods:
+                    period = six_column_periods[value_index]
+                elif x_center is not None and period_anchors:
                     nearest = min(period_anchors, key=lambda anchor: abs(anchor[0] - x_center))
                     period = nearest[1]
                 else:
