@@ -33,11 +33,10 @@ def classify_scope(context: object) -> str:
     """Classify the nearest explicit standalone/consolidated cue in local context."""
     text = re.sub(r"\s+", " ", str(context or "")).lower()
     matches = list(re.finditer(r"\b(standalone|consolidated)\b", text))
-    if not matches:
+    labels = {match.group(1) for match in matches}
+    if len(labels) != 1:
         return "Unknown"
-    # A local context may contain both words; the last nearby heading is the
-    # best available cue. Callers should pass table-local context, not whole PDF.
-    return "Standalone" if matches[-1].group(1) == "standalone" else "Consolidated"
+    return "Standalone" if "standalone" in labels else "Consolidated"
 
 
 def classify_statement(context: object, metric: Optional[str] = None) -> str:
