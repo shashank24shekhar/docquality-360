@@ -548,11 +548,13 @@ def extract_financial_facts(page_results, tables, reporting_period):
     def metric_for(label):
         n = normalized(label)
         # A row mentioning associates' net profit before tax is not PAT.
+        if "before share of" in n:
+            return None
         if "before tax" in n and ("profit" in n or "loss" in n):
             return "Profit Before Tax"
         if any(x in n for x in (
             "profit after tax", "net profit after tax", "profit for the period",
-            "profit for the year", "profit attributable to owners"
+            "profit for the year"
         )):
             return "Profit After Tax"
         # Specific labels must win before broad aliases.
