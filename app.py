@@ -411,11 +411,15 @@ def period_candidates(filename, metadata, pages):
     found = []
     for page in pages[:3]:
         for line in (page.get("text") or "").splitlines():
-            if re.search(r"\bquarter\b", line, re.I) and re.search(r"\bended\b", line, re.I):
-                # A common Indian results heading says "Quarter and Half year ended";
-                # the document's primary reporting period is the quarter.
+            if re.search(r"\b(quarter|three months)\b", line, re.I) and re.search(r"\bended\b", line, re.I):
+                # Indian results headings often say "three months and six months ended".
+                # The document identity is the standalone quarter; cumulative YTD
+                # periods are assigned later from each table column header.
                 quarter_line = re.sub(
-                    r"\bquarter\s+and\s+half[- ]year\b", "quarter", line, flags=re.I
+                    r"\bthree months\s+and\s+six months\b", "three months", line, flags=re.I
+                )
+                quarter_line = re.sub(
+                    r"\bquarter\s+and\s+half[- ]year\b", "quarter", quarter_line, flags=re.I
                 )
                 detected = indian_period_from_header(quarter_line, None)
                 if detected and re.match(r"Q[1-4]\s+FY", detected):
@@ -1472,7 +1476,7 @@ else:
                     if re.match(r"Q[1-4] FY", str(latest_period or "")):
                         return 3 if "three months ended" in ev else (0 if "year to date" in ev else 1)
                     if str(latest_period or "").startswith("H1 "):
-                        return 3 if "year to date" in ev or "six months ended" in ev else 1
+                        return 3 if re.search(r"year[- ]to[- ]date", ev) or "six months ended" in ev else 1
                     return 3 if "year ended" in ev else 1
                 rows["__rank"] = rows.apply(unit_rank, axis=1)
                 rows["confidence_rank"] = rows["confidence"].map({"High": 3, "Medium": 2, "Low": 1}).fillna(0)
