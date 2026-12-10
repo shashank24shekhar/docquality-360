@@ -888,7 +888,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
             # layout, preserve the column order and derive the period sequence from
             # the document's confirmed quarter.
             six_column_periods = None
-            period_match = re.fullmatch(r"Q([1-4])\\s+FY(\\d{2})", str(reporting_period or "").strip(), re.I)
+            period_match = re.fullmatch(r"Q([1-4])\s+FY(\d{2})", str(reporting_period or "").strip(), re.I)
             if len(value_words) == 6 and period_match and not page_is_cashflow:
                 quarter_num, fy_num = int(period_match.group(1)), int(period_match.group(2))
                 prior_fy = f"FY{(fy_num - 1) % 100:02d}"
