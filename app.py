@@ -227,7 +227,7 @@ def init_db():
         # Canonicalize period labels and enforce one fact per document/metric/period.
         conn.execute("DROP INDEX IF EXISTS uq_fact_document_metric_period")
         fact_rows = conn.execute(
-            "SELECT id, document_id, metric, reporting_period, confidence, statement_scope, statement_type FROM financial_facts ORDER BY id"
+            "SELECT id, document_id, metric, reporting_period, confidence, statement_scope, statement_type, business_segment FROM financial_facts ORDER BY id"
         ).fetchall()
         def _period_key(value):
             label = re.sub(r"\s+", " ", str(value or "").strip().upper())
@@ -253,7 +253,7 @@ def init_db():
         for row in fact_rows:
             canonical = _period_key(row["reporting_period"])
             conn.execute("UPDATE financial_facts SET reporting_period=? WHERE id=?", (canonical, row["id"]))
-            grouped.setdefault((row["document_id"], row["metric"], canonical, row["statement_scope"] or "Unknown", row["statement_type"] or "Other"), []).append(row)
+            grouped.setdefault((row["document_id"], row["metric"], canonical, row["statement_scope"] or "Unknown", row["statement_type"] or "Other", row["business_segment"] or "Unknown"), []).append(row)
         rank = {"HIGH": 3, "MEDIUM": 2, "LOW": 1}
         for duplicates in grouped.values():
             if len(duplicates) > 1:
@@ -275,7 +275,7 @@ def init_db():
         conn.execute("DROP INDEX IF EXISTS uq_fact_document_metric_period")
         conn.execute("""
             CREATE UNIQUE INDEX IF NOT EXISTS uq_fact_document_metric_period_scope_statement
-            ON financial_facts(document_id, metric, reporting_period, statement_scope, statement_type)
+            ON financial_facts(document_id, metric, reporting_period, statement_scope, statement_type, business_segment)
         """)
 
 
@@ -842,12 +842,12 @@ def extract_financial_facts(page_results, tables, reporting_period):
         }.get(unit_token.lower()) if unit_token else None
         page_currency = "INR" if page_unit or re.search(r"\b(inr|rupees|rs\.?)\b|₹", page_context, re.I) else None
         page_scope, page_statement = classify_statement_context(page_context)
-        page_norm = normalized(page_context)
-        if "ibuprofen business" in page_norm:
-            page_segment = "Ibuprofen"
-        elif "base business" in page_norm or "base revenue" in page_norm:
+        page_intro = normalized("\n".join((page_data.get("text") or "").splitlines()[:8]))
+        if "base business" in page_intro or "base revenue" in page_intro:
             page_segment = "Base Business"
-        elif "overall performance" in page_norm or "overall business" in page_norm:
+        elif "ibuprofen business" in page_intro or "ibuprofen revenue" in page_intro:
+            page_segment = "Ibuprofen"
+        elif "overall performance" in page_intro or "overall revenue" in page_intro:
             page_segment = "Overall"
         else:
             page_segment = "Unknown"
