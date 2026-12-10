@@ -503,13 +503,18 @@ def detect_doc_type(filename, text):
 
 def parse_number(value):
     raw = clean_text(value).replace(",", "").replace("₹", "").replace("$", "")
-    # Indian financial PDFs often use spaces as thousands separators:
-    # "2 617.06" means 2617.06, not 2.00.
-    raw = re.sub(r"(?<=\d)\s+(?=\d)", "", raw)
-    match = re.search(r"\(?-?\d+(?:\.\d+)?\)?", raw)
-    if not match:
+    # Indian financial PDFs sometimes split a single number across adjacent
+    # tokens: "2 617.06" -> 2617.06. Do not extract the first number from a
+    # cell containing several values (e.g. "538.0 (84.2) 4,952.1").
+    raw = re.sub(r"(?<=\d)\s+(?=\d)", "", raw).strip()
+    if raw in {"", "-", "—", "–"}:
         return None
-    return float(match.group(0).replace("(", "-").replace(")", ""))
+    if not re.fullmatch(r"(?:\(?-?\d+(?:\.\d+)?\)?|\(?-?\d+(?:\.\d+)?\)?%)", raw):
+        return None
+    try:
+        return float(raw.replace("(", "-").replace(")", "").replace("%", ""))
+    except ValueError:
+        return None
 
 
 def extract_financial_facts(page_results, tables, reporting_period):
@@ -693,7 +698,11 @@ def extract_financial_facts(page_results, tables, reporting_period):
             if row_index < 2 and not re.search(r"\d", label):
                 continue
             for col_index, cell in enumerate(row[1:], start=1):
-                if not clean_text(cell) or parse_number(cell) is None:
+                cell_text = clean_text(cell)
+                # A single table cell must represent exactly one numeric fact.
+                # Reject footnote-only markers and cells that contain several
+                # neighbouring column values instead of silently taking value 1.
+                if not cell_text or cell_text in {"(1)", "(2)", "(3)", "(4)", "(5)", "(6)", "(7)", "(8)", "(9)"} or parse_number(cell_text) is None:
                     continue
                 header = headers[col_index] if col_index < len(headers) else ""
                 period_header = header
@@ -827,6 +836,11 @@ def extract_financial_facts(page_results, tables, reporting_period):
             if not metric:
                 continue
             words = sorted(visual_line.get("words", []), key=lambda w: w.get("x0", 0))
+            # Skip narrative paragraphs and note disclosures. A layout fact
+            # must be a recognised financial statement row, not a sentence that
+            # happens to mention a metric name.
+            if not re.match(r"^(?:revenue|total income|profit|loss|basic eps|diluted eps|earnings per share|finance costs|depreciation|total assets|current assets|total equity|total liabilities|current liabilities|borrowings|cash and cash equivalents|net cash|cash generated)", normalized(line_text)):
+                continue
             raw_tokens = []
             for word in words:
                 token = clean_text(word.get("text", ""))
