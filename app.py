@@ -822,7 +822,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
         page_context = " ".join([page_data.get("text", "")] + lines[:15])
         page_currency, page_unit = detect_currency_unit(page_context)
         page_scope, page_statement = classify_statement_context(page_context)
-        page_intro = normalized("\\n".join((page_data.get("text") or "").splitlines()[:24]))
+        page_intro = normalized("\n".join((page_data.get("text") or "").splitlines()[:24]))
         page_segment = detect_business_segment(page_intro)
         page_is_cashflow = "cash flow from operating activities" in page_context.lower()
         existing_metric_periods = {(f["metric"], f["period"]) for f in facts if f["page"] == page_no}
@@ -2028,7 +2028,6 @@ else:
                 index=available_segments.index(default_segment),
                 format_func=lambda value: "Unclassified / not identified" if value == "Unknown" else value
             )
-            facts = facts[segment_labels == selected_segment].copy()
             known_segments = [name for name in segment_values if name != "Unknown"]
             facts = facts[segment_labels == selected_segment].copy()
             if selected_segment == "Unknown" and known_segments:
