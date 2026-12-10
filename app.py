@@ -167,6 +167,16 @@ def init_db():
         for duplicates in grouped.values():
             if len(duplicates) > 1:
                 winner = max(duplicates, key=lambda row: (rank.get(str(row["confidence"] or "").upper(), 0), -row["id"]))
+                values = {row["id"] for row in duplicates}
+                numeric_values = conn.execute(
+                    f"SELECT DISTINCT numeric_value FROM financial_facts WHERE id IN ({','.join('?' for _ in values)})",
+                    tuple(values)
+                ).fetchall()
+                if len(numeric_values) > 1:
+                    conn.execute(
+                        "UPDATE financial_facts SET review_status='Needs review', confidence='Low' WHERE id=?",
+                        (winner["id"],)
+                    )
                 conn.executemany(
                     "DELETE FROM financial_facts WHERE id=?",
                     [(row["id"],) for row in duplicates if row["id"] != winner["id"]]
@@ -517,6 +527,14 @@ def extract_financial_facts(page_results, tables, reporting_period):
         canonical_period = canonical_reporting_period(period or reporting_period)
         key = (metric, canonical_period)
         if key in seen:
+            existing = next((item for item in facts
+                             if (item["metric"], item["period"]) == key), None)
+            if existing and abs(existing["numeric_value"] - numeric) > 0.000001:
+                existing["review_status"] = "Needs review"
+                existing["confidence"] = "Low"
+                existing["evidence"] = (
+                    existing["evidence"] + f" | Conflicting value also extracted: {raw} ({ev[:180]})"
+                )[:600]
             return
         seen.add(key)
         facts.append({
@@ -524,6 +542,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
             "unit": inferred_unit, "currency": inferred_currency,
             "period": canonical_period, "page": page,
             "evidence": ev[:600], "confidence": confidence,
+            "review_status": "Pending review",
         })
 
     def metric_for(label):
@@ -735,7 +754,7 @@ def save_document(upload, analysis, company, fiscal_year, quarter, reporting_per
                 doc_id, company, fact["metric"], fact["reported_value"],
                 fact["numeric_value"], fact["unit"], fact["currency"],
                 fact.get("period") or reporting_period, fact["page"], fact["evidence"],
-                fact["confidence"], "Pending review", datetime.now().isoformat(timespec="seconds")
+                fact["confidence"], fact.get("review_status", "Pending review"), datetime.now().isoformat(timespec="seconds")
             ))
         return int(doc_id), False
 
