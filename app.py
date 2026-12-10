@@ -1165,7 +1165,9 @@ if module == "Upload & Extract":
             progress = st.progress(0)
             for index, upload in enumerate(uploads):
                 try:
-                    raw = extract_pdf(upload.getvalue())
+                    upload_bytes = upload.getvalue()
+                    scan_key = hashlib.sha256(upload.name.encode("utf-8") + upload_bytes).hexdigest()[:16]
+                    raw = extract_pdf(upload_bytes)
                     companies = company_candidates(upload.name, raw["metadata"], raw["page_results"])
                     periods = period_candidates(upload.name, raw["metadata"], raw["page_results"])
                     company = companies[0]["company"] if companies and companies[0]["score"] >= 20 else ""
@@ -1173,7 +1175,7 @@ if module == "Upload & Extract":
                     facts = extract_financial_facts(raw["page_results"], raw["tables"], period)
                     score, score_parts = extraction_score(company, period, raw["page_results"], raw["text"], raw["tables"], facts)
                     raw.update({
-                        "filename": upload.name, "upload": upload,
+                        "filename": upload.name, "upload": upload, "scan_key": scan_key,
                         "company_candidates": companies, "period_candidates": periods,
                         "suggested_company": company, "suggested_period": period,
                         "suggested_doc_type": detect_doc_type(upload.name, raw["text"]),
@@ -1208,12 +1210,12 @@ if module == "Upload & Extract":
                 company_default = item["suggested_company"]
                 company_value = left.text_input(
                     "Company name — confirm carefully", value=company_default,
-                    key=f"company_{i}", help="Edit the detected company or enter a new company name."
+                    key=f"company_{item['scan_key']}", help="Edit the detected company or enter a new company name."
                 )
                 period_options = [x["period"] for x in item["period_candidates"]]
                 period_value = right.text_input(
                     "Reporting period — confirm carefully", value=item["suggested_period"],
-                    key=f"period_{i}", help="Examples: FY26 Q3, FY 2026, FY27 Q1."
+                    key=f"period_{item['scan_key']}", help="Examples: FY26 Q3, FY 2026, FY27 Q1."
                 )
                 fiscal_year = ""
                 quarter = ""
@@ -1228,7 +1230,7 @@ if module == "Upload & Extract":
                 doc_type = st.selectbox(
                     "Document type", DOC_TYPES,
                     index=DOC_TYPES.index(item["suggested_doc_type"]) if item["suggested_doc_type"] in DOC_TYPES else len(DOC_TYPES)-1,
-                    key=f"type_{i}"
+                    key=f"type_{item['scan_key']}"
                 )
                 with st.expander("Identification evidence and extraction preview"):
                     st.write("**Company evidence:**", item["company_evidence"])
@@ -1249,7 +1251,7 @@ if module == "Upload & Extract":
                     with st.expander("View extracted text"):
                         st.text(item["text"][:30000] or "No text extracted.")
 
-                if st.button("Commit this document", key=f"commit_{i}", type="primary",
+                if st.button("Commit this document", key=f"commit_{item['scan_key']}", type="primary",
                              disabled=not clean_text(company_value) or not clean_text(period_value)):
                     item["company_confirmed"] = clean_text(company_value)
                     item["period_confirmed"] = clean_text(period_value)
