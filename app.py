@@ -18,6 +18,7 @@ from financial_document_engine import (
     classify_scope as engine_classify_scope,
     classify_statement as engine_classify_statement,
     detect_business_segment,
+    detect_business_segments,
     detect_currency_unit,
     period_basis,
 )
@@ -805,8 +806,9 @@ def extract_financial_facts(page_results, tables, reporting_period):
                 effective_statement = table_statement
                 if effective_statement == "Other":
                     effective_statement = classify_statement_context(unit_context, metric)[1]
+                column_segment = detect_business_segment(header) or table_segment
                 add(metric, cell, page, evidence, "High", period, row_unit, row_currency,
-                    table_scope, effective_statement, table_segment)
+                    table_scope, effective_statement, column_segment)
 
     # Coordinate-based line fallback for tables that pdfplumber collapses into a single cell.
     # Use PyMuPDF word coordinates to group text into visual rows and retain x-position order.
@@ -2035,11 +2037,16 @@ else:
                 format_func=lambda value: "Unclassified / not identified" if value == "Unknown" else value
             )
             facts = facts[segment_labels == selected_segment].copy()
-            if selected_segment == "Unknown":
-                st.warning("Business segment is not identified in the source facts. To prevent mixing Base Business and Ibuprofen figures, the scorecard and derived ratios are withheld until segment classification is available. Raw facts remain visible below.")
+            known_segments = [name for name in segment_values if name != "Unknown"]
+            facts = facts[segment_labels == selected_segment].copy()
+            if selected_segment == "Unknown" and known_segments:
+                st.warning("Business segment is not identified for these facts. Because this document contains explicitly classified segments, the unclassified facts are kept separate and excluded from segment scorecards to avoid mixing.")
                 model, periods = {}, []
             else:
-                st.caption(f"Figures below are restricted to the **{selected_segment}** segment. Ratios use only values from this segment and reporting period.")
+                if selected_segment == "Unknown":
+                    st.info("No business segments were explicitly identified. Showing available company-level facts as provisional; verify the source statement scope before relying on derived ratios.")
+                else:
+                    st.caption(f"Figures below are restricted to the **{selected_segment}** segment. Ratios use only values from this segment and reporting period.")
                 model, periods = company_financial_model(facts)
             # Default to the latest quarter with usable headline data, but let
             # analysts inspect any extracted reporting period, including H1/FY.
