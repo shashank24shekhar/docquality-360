@@ -41,25 +41,56 @@ def classify_scope(context: object) -> str:
 
 
 def classify_statement(context: object, metric: Optional[str] = None) -> str:
-    """Classify statement type from local headings, with metric semantics as fallback."""
-    text = re.sub(r"\s+", " ", str(context or "")).lower()
-    if re.search(r"\b(cash flow|cash flows|net cash generated|cash generated from operations)\b", text):
-        return "Cash Flow"
-    if re.search(r"\b(balance sheet|assets and liabilities|statement of assets)\b", text):
-        return "Balance Sheet"
-    if re.search(r"\b(profit and loss|statement of profit|financial results|income statement)\b", text):
-        return "Income Statement"
+    """Classify a fact using metric semantics first, then local statement headings."""
     m = re.sub(r"[^a-z0-9]+", " ", str(metric or "").lower()).strip()
-    if m in {"total assets", "current assets", "non current assets", "total equity",
-             "total liabilities", "current liabilities", "borrowings",
-             "current borrowings", "non current borrowings", "cash and cash equivalents"}:
+    balance_metrics = {
+        "total assets", "current assets", "non current assets", "total equity",
+        "total liabilities", "current liabilities", "borrowings",
+        "current borrowings", "non current borrowings", "cash and cash equivalents",
+    }
+    cash_metrics = {
+        "operating cash flow", "investing cash flow", "financing cash flow",
+        "cash generated from operations", "capital expenditure",
+    }
+    income_metrics = {
+        "revenue", "total income", "other income", "ebitda", "ebitda margin",
+        "profit before tax", "profit after tax", "eps", "finance costs",
+        "depreciation amortisation", "gross margin", "pat margin", "pbt margin",
+    }
+    if m in balance_metrics:
         return "Balance Sheet"
-    if m in {"operating cash flow", "investing cash flow", "financing cash flow",
-             "cash generated from operations", "capital expenditure"}:
+    if m in cash_metrics:
         return "Cash Flow"
-    if m:
+    if m in income_metrics:
+        return "Income Statement"
+    text = re.sub(r"\\s+", " ", str(context or "")).lower()
+    if re.search(r"\\b(cash flow|cash flows|net cash generated|cash generated from operations)\\b", text):
+        return "Cash Flow"
+    if re.search(r"\\b(balance sheet|assets and liabilities|statement of assets)\\b", text):
+        return "Balance Sheet"
+    if re.search(r"\\b(profit and loss|statement of profit|financial results|income statement)\\b", text):
         return "Income Statement"
     return "Other"
+
+
+def scale_to_millions(value: float, unit: object):
+    """Convert explicit INR monetary scales to INR millions; unknown stays None."""
+    label = re.sub(r"[^a-z0-9]+", " ", str(unit or "").lower()).strip()
+    factors = {
+        "thousands of crores": 10000.0,
+        "crores": 10.0,
+        "crore": 10.0,
+        "lakhs": 0.1,
+        "lakh": 0.1,
+        "billions": 1000.0,
+        "billion": 1000.0,
+        "millions": 1.0,
+        "million": 1.0,
+        "thousands": 0.001,
+        "thousand": 0.001,
+    }
+    factor = factors.get(label)
+    return float(value) * factor if factor is not None else None
 
 
 def detect_business_segments(*contexts: object):
