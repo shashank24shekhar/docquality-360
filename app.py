@@ -563,16 +563,43 @@ def extract_financial_facts(page_results, tables, reporting_period):
         }.get(unit_token.lower()) if unit_token else None
         page_currency = "INR" if page_unit or re.search(r"\b(inr|rupees|rs\.?)\b|₹", page_context, re.I) else None
         existing_metric_pages = {(f["metric"], f["page"]) for f in facts}
-        for i, line in enumerate(lines):
-            metric = metric_for(line)
+
+        # Build period anchors from date-bearing visual header rows. The x-position
+        # lets us associate comparative values with the correct date column.
+        period_anchors = []
+        for visual_line in layout_lines:
+            line_text = clean_text(visual_line.get("text", ""))
+            detected_period = period_from_header(line_text, None)
+            if detected_period:
+                words = visual_line.get("words", [])
+                if words:
+                    left = min(w["x0"] for w in words)
+                    right = max(w["x1"] for w in words)
+                    period_anchors.append(((left + right) / 2, detected_period))
+
+        for visual_line in layout_lines:
+            line_text = clean_text(visual_line.get("text", ""))
+            metric = metric_for(line_text)
             if not metric or (metric, page_no) in existing_metric_pages:
                 continue
-            nums = re.findall(r"\(?-?\d[\d,]*(?:\.\d+)?\)?", line)
-            if not nums and i + 1 < len(lines):
-                nums = re.findall(r"\(?-?\d[\d,]*(?:\.\d+)?\)?", lines[i + 1])
-            # Avoid inventing comparative periods when the flattened line has no column headers.
-            if len(nums) == 1:
-                add(metric, nums[0], page_no, line, "Low", reporting_period, page_unit, page_currency)
+            words = visual_line.get("words", [])
+            value_words = []
+            for word in words:
+                token = clean_text(word.get("text", ""))
+                if re.fullmatch(r"\\(?-?\\d[\\d,]*(?:\\.\\d+)?\\)?", token):
+                    value_words.append((float(word["x0"] + word["x1"]) / 2, token))
+            if not value_words:
+                value_words = [(None, token) for token in re.findall(r"\\(?-?\\d[\\d,]*(?:\\.\\d+)?\\)?", line_text)]
+            for x_center, token in value_words:
+                if x_center is not None and period_anchors:
+                    nearest = min(period_anchors, key=lambda anchor: abs(anchor[0] - x_center))
+                    period = nearest[1]
+                else:
+                    period = reporting_period if len(value_words) == 1 else None
+                if period:
+                    add(metric, token, page_no, line_text, "Medium" if period_anchors else "Low",
+                        period, page_unit, page_currency)
+                    existing_metric_pages.add((metric, page_no))
 
     return facts
 
