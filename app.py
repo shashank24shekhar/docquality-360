@@ -493,7 +493,16 @@ def extract_financial_facts(page_results, tables, reporting_period):
         if not rows:
             continue
         page = table.get("page", 1)
-        header_rows = rows[:1] if any("period ended" in clean_text(c).lower() or "three months" in clean_text(c).lower() or "as at" in clean_text(c).lower() for c in (rows[0] if rows else [])) else rows[:min(3, len(rows))]
+        # Keep all stacked header rows (e.g. "Three months ended" on one row
+        # and Sep 30, 2025 / Sep 30, 2024 on the next) until the first metric row.
+        header_rows = []
+        for candidate_row in rows[:5]:
+            candidate_label = clean_text(candidate_row[0]) if candidate_row else ""
+            if metric_for(candidate_label):
+                break
+            header_rows.append(candidate_row)
+        if not header_rows:
+            header_rows = rows[:1]
         width = max((len(r) for r in rows), default=0)
         headers = []
         for col in range(width):
