@@ -493,9 +493,11 @@ def period_candidates(filename, metadata, pages):
     # A statement heading on the opening pages is more authoritative than a
     # filename, which may be stale or incorrectly named (e.g. Q2FY26 vs Sep-2026).
     sources = [
-        # Recognise compact identity tokens such as Q2FY27 in filenames.
-        ("Filename", Path(filename).stem, 300),
-        ("PDF metadata", " ".join(str(metadata.get(k) or "") for k in ["title", "subject", "keywords"]), 20),
+        # Explicit filename period is authoritative; the first page and table
+        # headers are the next-best evidence, followed by metadata/body references.
+        ("Filename", Path(filename).stem, 10000),
+        ("First page / table header", (pages[0].get("text") or "") if pages else "", 500),
+        ("PDF metadata", " ".join(str(metadata.get(k) or "") for k in ["title", "subject", "keywords"]), 100),
         ("Document text", "\n".join(p["text"] for p in pages[:3]), 10),
     ]
     found = []
@@ -522,7 +524,7 @@ def period_candidates(filename, metadata, pages):
                     found.append({
                         "period": detected,
                         "source": "Opening statement heading",
-                        "weight": 250,
+                        "weight": 500,
                         "evidence": clean_text(line),
                     })
     patterns = [
