@@ -558,7 +558,13 @@ def extract_financial_facts(page_results, tables, reporting_period):
 
     def metric_for(label):
         n = normalized(label)
-        # A row mentioning associates' net profit before tax is not PAT.
+        # Keep statement sections distinct: non-current rows must not be
+        # classified as current balance-sheet metrics by substring matching.
+        if "non current assets" in n or "non current liabilities" in n:
+            return None
+        if "non current borrowings" in n or "noncurrent borrowings" in n:
+            return "Non-current Borrowings"
+        # A row mentioning associates' net profit before tax is not PBT.
         if "before share of" in n:
             return None
         if "before tax" in n and ("profit" in n or "loss" in n):
@@ -748,7 +754,10 @@ def extract_financial_facts(page_results, tables, reporting_period):
             # not additional P&L facts, so do not merge them into the same key.
             if page_is_cashflow and metric in {
                 "Finance Costs", "Profit Before Tax", "Profit After Tax",
-                "Revenue", "Total Income", "EPS", "EBITDA"
+                "Revenue", "Total Income", "EPS", "EBITDA",
+                "Total Assets", "Current Assets", "Total Equity", "Total Liabilities",
+                "Current Liabilities", "Current Borrowings", "Non-current Borrowings",
+                "Borrowings", "Cash & Cash Equivalents"
             }:
                 continue
             if metric == "Borrowings":
