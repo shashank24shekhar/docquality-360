@@ -1571,7 +1571,7 @@ elif module == "Home":
             st.session_state["pending_workspace"] = "Enrich & Update"
             st.rerun()
         if c3.button("Upload document", use_container_width=True):
-            st.session_state["workspace"] = "Upload & Extract"
+            st.session_state["pending_workspace"] = "Upload & Extract"
             st.rerun()
 
     with st.expander("Document management · delete or reset test data"):
