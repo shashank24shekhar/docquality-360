@@ -1149,13 +1149,18 @@ else:
         else:
             facts["created_at"] = facts["document_created_at"].fillna(facts["created_at"])
             model, periods = company_financial_model(facts)
-            # Ignore a period that contains only unresolved extraction candidates.
+            # Headline scorecard must use the latest standalone quarter, not a
+            # cumulative H1 or full-year period that happens to sort later.
+            quarter_periods = [p for p in periods if re.match(r"^Q[1-4] FY\\d{2}$", p)]
             latest_period = next(
-                (period for period in periods if any(
+                (period for period in quarter_periods if any(
                     model.get(period, {}).get(metric) is not None
                     for metric in ("Revenue", "Profit After Tax", "Profit Before Tax", "EBITDA")
                 )),
-                periods[0] if periods else None
+                next((period for period in periods if any(
+                    model.get(period, {}).get(metric) is not None
+                    for metric in ("Revenue", "Profit After Tax", "Profit Before Tax", "EBITDA")
+                )), periods[0] if periods else None)
             )
             latest = model.get(latest_period, {}) if latest_period else {}
             prior_period = comparable_period(latest_period, periods) if latest_period else None
