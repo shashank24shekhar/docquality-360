@@ -379,54 +379,137 @@ def parse_number(value):
 
 
 def extract_financial_facts(page_results, tables, reporting_period):
-    """Extract labelled values from table rows first, then nearby text lines."""
+    """Reconstruct financial facts from table rows and their column headers."""
     facts = []
     seen = set()
 
-    def add(metric, value, page, evidence, confidence):
-        key = (metric, clean_text(value).lower(), page)
-        if key in seen or not clean_text(value):
+    def period_from_header(header, fallback):
+        h = clean_text(header).lower()
+        m = re.search(r"september\s+30,?\s*(20\d{2})", h)
+        if m:
+            year = int(m.group(1))
+            if "year to date" in h or "period ended" in h:
+                return f"H1 FY{str(year + 1)[-2:]}" if "year to date" in h else f"Period ended Sep 30 {year}"
+            return f"Q2 FY{str(year + 1)[-2:]}" if "three months" in h else fallback
+        m = re.search(r"june\s+30,?\s*(20\d{2})", h)
+        if m:
+            year = int(m.group(1))
+            return f"Q1 FY{str(year + 1)[-2:]}"
+        m = re.search(r"march\s+31,?\s*(20\d{2})", h)
+        if m:
+            return f"FY{str(int(m.group(1)))[-2:]}"
+        m = re.search(r"september\s+30,?\s*(20\d{2})", h)
+        if m:
+            return f"H1 FY{str(int(m.group(1)) + 1)[-2:]}"
+        return fallback
+
+    def add(metric, value, page, evidence, confidence, period, unit=None, currency=None):
+        raw = clean_text(value)
+        numeric = parse_number(raw)
+        if numeric is None:
+            return
+        ev = clean_text(evidence)
+        inferred_currency = currency or ("INR" if re.search(r"\b(rs\.?|inr|₹)\b", ev, re.I) else None)
+        inferred_unit = unit or ("Crores" if re.search(r"\b(rs\.?\s*in\s*crores?|in\s*crores?)\b", ev, re.I) else None)
+        key = (metric, round(numeric, 6), period, page)
+        if key in seen:
             return
         seen.add(key)
-        currency = "INR" if "₹" in evidence or re.search(r"\b(rs\.?|inr)\b", evidence, re.I) else (
-            "USD" if "$" in evidence or re.search(r"\busd\b", evidence, re.I) else None)
-        unit_match = re.search(r"\b(crores?|cr|lakhs?|lacs?|millions?|mn|billions?|bn)\b", evidence, re.I)
-        unit = unit_match.group(1) if unit_match else ("%" if "%" in evidence else None)
         facts.append({
-            "metric": metric, "reported_value": clean_text(value),
-            "numeric_value": parse_number(value), "unit": unit, "currency": currency,
-            "period": reporting_period, "page": page, "evidence": clean_text(evidence)[:600],
-            "confidence": confidence,
+            "metric": metric, "reported_value": raw, "numeric_value": numeric,
+            "unit": inferred_unit, "currency": inferred_currency,
+            "period": period or reporting_period, "page": page,
+            "evidence": ev[:600], "confidence": confidence,
         })
 
-    # Table rows preserve neighbouring cells, reducing the chance of mixing values.
+    def metric_for(label):
+        n = normalized(label)
+        # Specific labels must win before broad aliases.
+        rules = [
+            ("Revenue", ["revenue from operations", "total income", "revenue"]),
+            ("Profit After Tax", ["net profit/(loss) after tax", "net profit / (loss) after tax", "profit after tax", "profit for the period"]),
+            ("EPS", ["basic eps", "diluted eps", "earnings per equity share"]),
+            ("Operating Cash Flow", ["net cash generated from operating activities"]),
+            ("EBITDA", ["ebitda"]),
+            ("Finance Costs", ["finance costs"]),
+            ("Total Assets", ["total assets"]),
+            ("Total Equity", ["total equity"]),
+            ("Total Liabilities", ["total liabilities"]),
+            ("Borrowings", ["borrowings"]),
+            ("Cash & Cash Equivalents", ["cash cash equivalents", "cash equivalents"]),
+            ("Capital Expenditure", ["payments for purchase of property plant and equipment"]),
+        ]
+        for metric, aliases in rules:
+            if any(normalized(x) in n for x in aliases):
+                return metric
+        for metric, aliases in METRICS.items():
+            if any(normalized(x) in n for x in aliases):
+                return metric
+        return None
+
+    # Parse each detected table as a matrix. Header rows establish period per value column.
     for table in tables:
         rows = table.get("rows", [])
-        for row in rows:
-            joined = " | ".join(row)
-            low = normalized(joined)
-            for metric, aliases in METRICS.items():
-                if any(normalized(a) in low for a in aliases):
-                    values = []
-                    for cell in row:
-                        if re.search(r"\d", cell) and not any(normalized(a) in normalized(cell) for a in aliases):
-                            values.append(cell)
-                    if values:
-                        add(metric, values[0], table["page"], joined, "Medium")
+        if not rows:
+            continue
+        page = table.get("page", 1)
+        header_rows = rows[:min(3, len(rows))]
+        width = max((len(r) for r in rows), default=0)
+        headers = []
+        for col in range(width):
+            headers.append(" ".join(clean_text(r[col]) for r in header_rows if col < len(r) and clean_text(r[col])))
+        unit_context = " ".join(
+            clean_text(cell) for row in rows[:5] for cell in row if cell
+        )
+        table_unit = "Crores" if re.search(r"\b(rs\.?\s*in\s*crores?|in\s*crores?)\b", unit_context, re.I) else None
+        table_currency = "INR" if table_unit or re.search(r"\b(inr|rupees|rs\.?)\b", unit_context, re.I) else None
 
-    # Text fallback captures labelled values with a short, same-line context window.
-    for page in page_results:
-        lines = [clean_text(x) for x in page["text"].splitlines() if clean_text(x)]
-        for i, line in enumerate(lines):
-            low = normalized(line)
-            for metric, aliases in METRICS.items():
-                if any(normalized(a) in low for a in aliases):
-                    candidate = line
-                    if not re.search(r"\d", candidate) and i + 1 < len(lines):
-                        candidate += " | " + lines[i + 1]
-                    match = re.search(r"(-?\(?\d[\d,]*(?:\.\d+)?\)?\s*%?)", candidate)
-                    if match:
-                        add(metric, match.group(1), page["page"], candidate, "Medium" if page["method"] == "Native text" else "Low")
+        for row_index, row in enumerate(rows):
+            if not row:
+                continue
+            label = clean_text(row[0])
+            metric = metric_for(label)
+            if not metric or normalized(label) in ("particulars", "expenses", "assets", "liabilities"):
+                continue
+            # Skip header rows; only numeric cells in the value columns become facts.
+            if row_index < 2 and not re.search(r"\d", label):
+                continue
+            for col_index, cell in enumerate(row[1:], start=1):
+                if not clean_text(cell) or parse_number(cell) is None:
+                    continue
+                header = headers[col_index] if col_index < len(headers) else ""
+                period = period_from_header(header, reporting_period)
+                if period == reporting_period and not header:
+                    period = reporting_period
+                evidence = f"{label} | {cell} | Column: {header} | Table unit: {table_unit or 'not detected'}"
+                add(metric, cell, page, evidence, "High", period, table_unit, table_currency)
+
+    # Coordinate-based line fallback for tables that pdfplumber collapses into a single cell.
+    # Use PyMuPDF word coordinates to group text into visual rows and retain x-position order.
+    for page_data in page_results:
+        page_no = page_data["page"]
+        if any(f["page"] == page_no for f in facts):
+            continue
+        try:
+            import fitz
+            # The original page object is not retained, so this fallback uses extracted lines.
+            lines = [clean_text(x) for x in page_data["text"].splitlines() if clean_text(x)]
+            page_unit = "Crores" if any(re.search(r"\b(rs\.?\s*in\s*crores?|in\s*crores?)\b", x, re.I) for x in lines[:12]) else None
+            page_currency = "INR" if page_unit else None
+            for i, line in enumerate(lines):
+                metric = metric_for(line)
+                if not metric:
+                    continue
+                nums = re.findall(r"\(?-?\d[\d,]*(?:\.\d+)?\)?", line)
+                if not nums and i + 1 < len(lines):
+                    nums = re.findall(r"\(?-?\d[\d,]*(?:\.\d+)?\)?", lines[i + 1])
+                if not nums:
+                    continue
+                # Only use a line fallback when it contains a single unambiguous value.
+                if len(nums) == 1:
+                    add(metric, nums[0], page_no, line, "Low", reporting_period, page_unit, page_currency)
+        except Exception:
+            continue
     return facts
 
 
@@ -512,7 +595,7 @@ def company_health_status(metric, value):
 st.title("📊 DocQuality 360")
 st.caption("Document intelligence for reliable company financial information.")
 
-module = st.sidebar.radio("Workspace", ["Upload & Extract", "Company Snapshot"])
+module = st.sidebar.radio("Workspace", ["Upload & Extract", "Company Snapshot", "Document Management"])
 st.sidebar.divider()
 st.sidebar.caption("Upload → Identify → Confirm → Extract → Snapshot")
 
@@ -651,6 +734,53 @@ if module == "Upload & Extract":
             st.dataframe(fact_df, use_container_width=True, hide_index=True)
         else:
             st.info("No financial fact candidates stored for this document.")
+
+
+elif module == "Document Management":
+    st.header("Document Management")
+    st.write("Review stored documents and remove individual uploads or clear the workspace when testing. Deletion removes the document record, its extracted financial facts and the stored PDF.")
+    docs = load_documents()
+    if docs.empty:
+        st.info("The repository is already empty.")
+    else:
+        cols = ["id", "filename", "company", "reporting_period", "doc_type", "created_at"]
+        st.dataframe(docs[cols], use_container_width=True, hide_index=True)
+        selected_id = st.selectbox(
+            "Select a document to delete",
+            docs["id"].tolist(),
+            format_func=lambda x: f"#{x} · {docs.loc[docs.id == x, 'filename'].iloc[0]}"
+        )
+        selected = docs[docs["id"] == selected_id].iloc[0]
+        st.warning(f"Selected: {selected['filename']} — {selected['company']} · {selected['reporting_period']}")
+        confirm_one = st.checkbox("I understand this permanently deletes the selected document and its extracted facts.", key="confirm_delete_one")
+        if st.button("Delete selected document", type="secondary", disabled=not confirm_one):
+            with db() as conn:
+                row = conn.execute("SELECT stored_path FROM documents WHERE id=?", (int(selected_id),)).fetchone()
+                conn.execute("DELETE FROM financial_facts WHERE document_id=?", (int(selected_id),))
+                conn.execute("DELETE FROM documents WHERE id=?", (int(selected_id),))
+            if row and row["stored_path"]:
+                path = ROOT / row["stored_path"]
+                if path.exists():
+                    path.unlink()
+            st.success("Document and associated extracted facts deleted.")
+            st.rerun()
+        st.divider()
+        st.subheader("Reset document repository")
+        st.caption("This permanently deletes every committed document, all extracted financial facts and stored uploaded PDFs. It does not delete application code.")
+        confirm_all = st.checkbox("I understand this permanently deletes ALL documents and extracted facts.", key="confirm_delete_all")
+        typed = st.text_input("Type DELETE ALL to confirm")
+        if st.button("Delete all documents", type="primary", disabled=not (confirm_all and typed == "DELETE ALL")):
+            with db() as conn:
+                paths = conn.execute("SELECT stored_path FROM documents").fetchall()
+                conn.execute("DELETE FROM financial_facts")
+                conn.execute("DELETE FROM documents")
+            for row in paths:
+                if row["stored_path"]:
+                    path = ROOT / row["stored_path"]
+                    if path.exists():
+                        path.unlink()
+            st.success("Repository cleared. You can now start a fresh test.")
+            st.rerun()
 
 else:
     st.header("Company Snapshot")
