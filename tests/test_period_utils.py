@@ -22,6 +22,26 @@ class IndianFinancialYearPeriodTests(unittest.TestCase):
         self.assertEqual(period_from_header("Nine months ended December 31, 2026"), "9M FY27")
         self.assertEqual(period_from_header("Year ended March 31, 2026"), "FY26")
 
+    def test_piramal_ytd_and_annual_column_headers(self):
+        # Piramal Pharma Q2 FY27 consolidated results: these columns share
+        # September dates but represent different durations.
+        self.assertEqual(
+            period_from_header("Year to date figures for current period ended September 30, 2026 (Unaudited)"),
+            "H1 FY27",
+        )
+        self.assertEqual(
+            period_from_header("Year to date figures for previous period ended September 30, 2025 (Unaudited)"),
+            "H1 FY26",
+        )
+        self.assertEqual(
+            period_from_header("For the Previous year ended March 31, 2026 (Audited)"),
+            "FY26",
+        )
+        self.assertEqual(
+            period_from_header("Year-to-date figures for previous period ended September 30, 2025"),
+            "H1 FY26",
+        )
+
     def test_day_first_dates(self):
         self.assertEqual(period_from_header("Three months ended 30 September 2026"), "Q2 FY27")
         self.assertEqual(period_from_header("Six months ended 30 September 2026"), "H1 FY27")
