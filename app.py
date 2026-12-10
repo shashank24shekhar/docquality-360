@@ -579,6 +579,9 @@ def extract_financial_facts(page_results, tables, reporting_period):
 
     def metric_for(label):
         n = normalized(label)
+        # PDF extraction sometimes renders EPS row markers as "al Basic EPS"
+        # and "bl Diluted EPS". Strip only these known prefixes.
+        n = re.sub(r"^(?:a|al|b|bl) (?=(?:basic|diluted) eps)", "", n)
         # Keep statement sections distinct: non-current rows must not be
         # classified as current balance-sheet metrics by substring matching.
         if n.startswith(("non current assets", "non current liabilities")):
@@ -1248,7 +1251,7 @@ if module == "Upload & Extract":
         selected = docs[docs["id"] == selected_id].iloc[0]
         st.caption(f"Company: {selected['company']} · Period: {selected['reporting_period']} · Evidence: {selected['company_evidence']} / {selected['period_evidence']}")
         with db() as conn:
-            fact_df = pd.read_sql_query("SELECT metric, reported_value, unit, currency, reporting_period, page_number, confidence, review_status, evidence FROM financial_facts WHERE document_id=? ORDER BY id", conn, params=(int(selected_id),))
+            fact_df = pd.read_sql_query("SELECT metric, reported_value, unit, currency, reporting_period, statement_scope, statement_type, page_number, confidence, review_status, evidence FROM financial_facts WHERE document_id=? ORDER BY id", conn, params=(int(selected_id),))
         if not fact_df.empty:
             st.dataframe(fact_df, use_container_width=True, hide_index=True)
         else:
