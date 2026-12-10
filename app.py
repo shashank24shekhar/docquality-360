@@ -1459,12 +1459,49 @@ if "workspace_v2_initialized" not in st.session_state:
 if "pending_workspace_v2" in st.session_state:
     st.session_state["workspace_v2"] = st.session_state.pop("pending_workspace_v2")
 
-module = st.sidebar.radio(
-    "Workspace", ["Home", "Upload & Extract", "Enrich & Update", "Validate", "Company Snapshot"],
-    key="workspace_v2", index=0
-)
+# Icon-led workspace navigation. The selected destination remains in session state.
+workspace_items = [
+    ("Home", ":material/home:"),
+    ("Upload & Extract", ":material/upload_file:"),
+    ("Enrich & Update", ":material/auto_fix_high:"),
+    ("Validate", ":material/fact_check:"),
+    ("Intelligent Outcomes", ":material/auto_awesome:"),
+    ("Company Snapshot", ":material/monitoring:"),
+]
+st.sidebar.markdown("#### Workspace")
+for _label, _icon in workspace_items:
+    if st.sidebar.button(
+        _label, key=f"workspace_nav_{_label.lower().replace(' ', '_').replace('&', 'and')}",
+        icon=_icon, type="primary" if st.session_state.get("workspace_v2", "Home") == _label else "secondary",
+        use_container_width=True
+    ):
+        st.session_state["pending_workspace_v2"] = _label
+        st.rerun()
+
+module = st.session_state.get("workspace_v2", "Home")
+
 st.sidebar.divider()
-st.sidebar.caption("Workflow: Upload → Enrich → Validate · Snapshot is a separate view")
+st.sidebar.markdown("#### Business Workflow")
+st.sidebar.caption("DOCUMENT-TO-INTELLIGENCE LIFECYCLE")
+st.sidebar.markdown(
+    """
+    <div style="font-size:0.88rem; line-height:1.35;">
+      <div style="margin:0.65rem 0;"><span style="color:#60A5FA;">▣</span> <b>Document Intake</b><br>
+      <span style="color:#AAB8CA;font-size:0.78rem;">Upload &amp; Extract · Upload financial reports</span></div>
+      <div style="margin:0.65rem 0;"><span style="color:#60A5FA;">⌕</span> <b>Data Extraction</b><br>
+      <span style="color:#AAB8CA;font-size:0.78rem;">Upload &amp; Extract · Capture facts and evidence</span></div>
+      <div style="margin:0.65rem 0;"><span style="color:#60A5FA;">⛭</span> <b>Data Enrichment</b><br>
+      <span style="color:#AAB8CA;font-size:0.78rem;">Enrich &amp; Update · Map and normalize metrics</span></div>
+      <div style="margin:0.65rem 0;"><span style="color:#FBBF24;">◉</span> <b>Quality Review</b><br>
+      <span style="color:#AAB8CA;font-size:0.78rem;">Validate · Inspect exceptions and evidence</span><br>
+      <span style="color:#FBBF24;font-size:0.68rem;font-weight:700;letter-spacing:.04em;">IN DEVELOPMENT</span></div>
+      <div style="margin:0.65rem 0;"><span style="color:#FBBF24;">✧</span> <b>Publish Intelligence</b><br>
+      <span style="color:#AAB8CA;font-size:0.78rem;">Intelligent Outcomes · Explore insights</span><br>
+      <span style="color:#FBBF24;font-size:0.68rem;font-weight:700;letter-spacing:.04em;">IN DEVELOPMENT</span></div>
+    </div>
+    """,
+    unsafe_allow_html=True
+)
 
 # Persistent Home shortcut on every non-Home workspace.
 if module != "Home":
@@ -2069,6 +2106,62 @@ elif module == "Validate":
         st.write("**Source page:**", evidence_row["page_number"])
         st.write("**Extracted value:**", evidence_row["reported_value"], evidence_row["unit"], evidence_row["currency"])
 
+
+
+elif module == "Intelligent Outcomes":
+    st.header("Intelligent Outcomes")
+    st.caption("A preview of how standardized company financial data can be translated into decision-ready intelligence.")
+    st.info("Concept preview · Illustrative data only. These charts and observations are not derived from uploaded company documents.")
+
+    # Illustrative preview data is deliberately separated from the live company database.
+    outcome_periods = ["FY22", "FY23", "FY24", "FY25", "FY26"]
+    outcome_df = pd.DataFrame({
+        "Period": outcome_periods,
+        "Revenue": [820, 910, 1040, 1180, 1325],
+        "EBITDA": [132, 150, 181, 212, 252],
+        "PAT": [62, 71, 86, 104, 128],
+    })
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Revenue", "₹1,325 Cr", "+12.3% YoY")
+    k2.metric("EBITDA", "₹252 Cr", "+18.9% YoY")
+    k3.metric("PAT", "₹128 Cr", "+23.1% YoY")
+    k4.metric("EBITDA margin", "19.0%", "+1.1 pp")
+
+    st.subheader("Financial performance")
+    chart_left, chart_right = st.columns(2)
+    with chart_left:
+        revenue_fig = px.area(outcome_df, x="Period", y="Revenue", markers=True,
+                              title="Revenue trajectory", labels={"Revenue": "₹ Crores"})
+        st.plotly_chart(revenue_fig, use_container_width=True)
+    with chart_right:
+        margin_df = outcome_df.assign(**{"EBITDA margin": outcome_df["EBITDA"] / outcome_df["Revenue"] * 100,
+                                         "PAT margin": outcome_df["PAT"] / outcome_df["Revenue"] * 100})
+        margin_fig = px.line(margin_df, x="Period", y=["EBITDA margin", "PAT margin"],
+                             markers=True, title="Profitability trends", labels={"value": "Margin (%)", "variable": "Metric"})
+        st.plotly_chart(margin_fig, use_container_width=True)
+
+    st.subheader("Intelligence themes")
+    insight_cols = st.columns(3)
+    with insight_cols[0]:
+        st.markdown("#### :material/trending_up: Growth")
+        st.write("Revenue has expanded across the illustrative five-year period.")
+        st.caption("Potential analysis: growth consistency and acceleration.")
+    with insight_cols[1]:
+        st.markdown("#### :material/account_balance: Profitability")
+        st.write("Illustrative EBITDA and PAT margins trend upward.")
+        st.caption("Potential analysis: operating leverage and margin resilience.")
+    with insight_cols[2]:
+        st.markdown("#### :material/health_and_safety: Financial health")
+        st.write("A consolidated view can connect leverage, liquidity and cash generation.")
+        st.caption("Potential analysis: balance-sheet strength and cash conversion.")
+
+    st.subheader("What this experience is designed to deliver")
+    st.markdown(
+        "- **Performance intelligence:** revenue, profitability and cash-flow trends.\n"
+        "- **Change detection:** notable movements across reporting periods.\n"
+        "- **Financial health:** liquidity, leverage and debt-servicing indicators.\n"
+        "- **Analyst-ready narratives:** evidence-linked observations with clear source context."
+    )
 
 
 else:
