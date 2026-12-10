@@ -898,7 +898,13 @@ def fact_value(frame, metric, period):
     rows = rows.sort_values(["review_rank", "confidence_rank", "created_at"], ascending=[False, False, False])
     usable = rows[rows["review_status"] != "Needs review"]
     if usable.empty:
-        return None
+        # If the database retains only one distinct candidate for this exact
+        # metric/period, surface it provisionally rather than hiding the whole
+        # period. If multiple distinct candidates remain, keep it unavailable.
+        candidates = pd.to_numeric(rows["numeric_value"], errors="coerce").dropna().unique()
+        if len(candidates) != 1:
+            return None
+        return float(candidates[0])
     value = pd.to_numeric(usable.iloc[0]["numeric_value"], errors="coerce")
     return None if pd.isna(value) else float(value)
 
@@ -1268,8 +1274,8 @@ else:
             c4.metric("Needs review", unresolved)
             if unresolved:
                 st.warning(
-                    f"{unresolved} extracted values have conflicting evidence and are excluded from headline calculations. "
-                    "Pending-review facts with a single unconflicted value are included provisionally."
+                    f"{unresolved} extracted values are flagged for review. Where only one distinct candidate remains for a metric and period, "
+                    "the snapshot may use it provisionally; unresolved competing candidates remain excluded. Check the detailed evidence before relying on provisional figures."
                 )
             if latest_period:
                 st.caption(f"Latest available period: {latest_period} · YoY comparison: {prior_period or 'not available'}")
@@ -1307,8 +1313,7 @@ else:
             # Derive units/currency from the latest reviewed source fact for each metric.
             def metric_unit(metric):
                 rows = facts[(facts["metric"] == metric) &
-                             (facts["reporting_period"].apply(canonical_reporting_period) == latest_period) &
-                             (facts["review_status"] != "Needs review")]
+                             (facts["reporting_period"].apply(canonical_reporting_period) == latest_period)]
                 if rows.empty:
                     return "Crores", "₹"
                 unit = rows.iloc[0]["unit"]
