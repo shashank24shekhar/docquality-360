@@ -42,7 +42,7 @@ METRICS = {
     "Revenue": ["revenue from operations", "total revenue", "revenue", "turnover", "sales"],
     "EBITDA": ["ebitda", "operating earnings"],
     "EBITDA Margin": ["ebitda margin"],
-    "Profit After Tax": ["profit after tax", "profit for the period", "net profit", "pat"],
+    "Profit After Tax": ["profit after tax", "net profit after tax", "profit for the period", "profit for the year"],
     "PAT Margin": ["pat margin", "net profit margin"],
     "EPS": ["earnings per share", "basic eps", "diluted eps"],
     "Gross Margin": ["gross margin", "gross profit margin"],
@@ -134,6 +134,48 @@ def init_db():
         conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_company ON documents(company)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_facts_company_period ON financial_facts(company, reporting_period)")
 
+        # Canonicalize period labels and enforce one fact per document/metric/period.
+        fact_rows = conn.execute(
+            "SELECT id, document_id, metric, reporting_period, confidence FROM financial_facts ORDER BY id"
+        ).fetchall()
+        def _period_key(value):
+            label = re.sub(r"\\s+", " ", str(value or "").strip().upper())
+            label = re.sub(r"[-_]+", " ", label)
+            label = re.sub(r"\\s+", " ", label)
+            q = re.search(r"\\bQ([1-4])\\s*FY\\s*(\\d{2,4})\\b", label)
+            if q:
+                quarter, year = q.groups()
+                return f"Q{quarter} FY{str(int(year) % 100).zfill(2)}"
+            q = re.search(r"\\bFY\\s*(\\d{2,4})\\s*Q([1-4])\\b", label)
+            if q:
+                year, quarter = q.groups()
+                return f"Q{quarter} FY{str(int(year) % 100).zfill(2)}"
+            h = re.search(r"\\bH1\\s*FY\\s*(\\d{2,4})\\b|\\bFY\\s*(\\d{2,4})\\s*H1\\b", label)
+            if h:
+                year = next(x for x in h.groups() if x)
+                return f"H1 FY{str(int(year) % 100).zfill(2)}"
+            fy = re.search(r"\\bFY\\s*(\\d{2,4})\\b", label)
+            if fy:
+                return f"FY{str(int(fy.group(1)) % 100).zfill(2)}"
+            return label
+        grouped = {}
+        for row in fact_rows:
+            canonical = _period_key(row["reporting_period"])
+            conn.execute("UPDATE financial_facts SET reporting_period=? WHERE id=?", (canonical, row["id"]))
+            grouped.setdefault((row["document_id"], row["metric"], canonical), []).append(row)
+        rank = {"HIGH": 3, "MEDIUM": 2, "LOW": 1}
+        for duplicates in grouped.values():
+            if len(duplicates) > 1:
+                winner = max(duplicates, key=lambda row: (rank.get(str(row["confidence"] or "").upper(), 0), -row["id"]))
+                conn.executemany(
+                    "DELETE FROM financial_facts WHERE id=?",
+                    [(row["id"],) for row in duplicates if row["id"] != winner["id"]]
+                )
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_fact_document_metric_period
+            ON financial_facts(document_id, metric, reporting_period)
+        """)
+
 
 init_db()
 
@@ -148,6 +190,29 @@ def normalized(value):
 
 def safe_filename(name):
     return re.sub(r"[^A-Za-z0-9._-]+", "_", Path(name).name)
+
+
+def canonical_reporting_period(value):
+    """Normalize equivalent fiscal period labels to one stable representation."""
+    label = re.sub(r"\\s+", " ", str(value or "").strip().upper())
+    label = re.sub(r"[-_]+", " ", label)
+    label = re.sub(r"\\s+", " ", label)
+    match = re.search(r"\\bQ([1-4])\\s*FY\\s*(\\d{2,4})\\b", label)
+    if match:
+        quarter, year = match.groups()
+        return f"Q{quarter} FY{str(int(year) % 100).zfill(2)}"
+    match = re.search(r"\\bFY\\s*(\\d{2,4})\\s*Q([1-4])\\b", label)
+    if match:
+        year, quarter = match.groups()
+        return f"Q{quarter} FY{str(int(year) % 100).zfill(2)}"
+    match = re.search(r"\\bH1\\s*FY\\s*(\\d{2,4})\\b|\\bFY\\s*(\\d{2,4})\\s*H1\\b", label)
+    if match:
+        year = next(x for x in match.groups() if x)
+        return f"H1 FY{str(int(year) % 100).zfill(2)}"
+    match = re.search(r"\\bFY\\s*(\\d{2,4})\\b", label)
+    if match:
+        return f"FY{str(int(match.group(1)) % 100).zfill(2)}"
+    return label
 
 
 def extract_pdf(data):
@@ -447,21 +512,30 @@ def extract_financial_facts(page_results, tables, reporting_period):
         if numeric is None:
             return
         ev = clean_text(evidence)
-        inferred_currency = currency or ("INR" if re.search(r"\b(rs\.?|inr|₹)\b", ev, re.I) else None)
-        inferred_unit = unit or ("Crores" if re.search(r"\b(rs\.?\s*in\s*crores?|in\s*crores?)\b", ev, re.I) else None)
-        key = (metric, round(numeric, 6), period, page)
+        inferred_currency = currency or ("INR" if re.search(r"\\b(rs\\.?|inr|₹)\\b", ev, re.I) else None)
+        inferred_unit = unit or ("Crores" if re.search(r"\\b(rs\\.?\\s*in\\s*crores?|in\\s*crores?)\\b", ev, re.I) else None)
+        canonical_period = canonical_reporting_period(period or reporting_period)
+        key = (metric, canonical_period)
         if key in seen:
             return
         seen.add(key)
         facts.append({
             "metric": metric, "reported_value": raw, "numeric_value": numeric,
             "unit": inferred_unit, "currency": inferred_currency,
-            "period": period or reporting_period, "page": page,
+            "period": canonical_period, "page": page,
             "evidence": ev[:600], "confidence": confidence,
         })
 
     def metric_for(label):
         n = normalized(label)
+        # A row mentioning associates' net profit before tax is not PAT.
+        if "before tax" in n and ("profit" in n or "loss" in n):
+            return "Profit Before Tax"
+        if any(x in n for x in (
+            "profit after tax", "net profit after tax", "profit for the period",
+            "profit for the year", "profit attributable to owners"
+        )):
+            return "Profit After Tax"
         # Specific labels must win before broad aliases.
         rules = [
             ("Revenue", ["revenue from operations", "total revenue", "revenue"]),
