@@ -581,19 +581,17 @@ def extract_financial_facts(page_results, tables, reporting_period):
         n = normalized(label)
         # Keep statement sections distinct: non-current rows must not be
         # classified as current balance-sheet metrics by substring matching.
-        if "non current assets" in n or "non current liabilities" in n:
+        if n.startswith(("non current assets", "non current liabilities")):
             return None
-        if "non current borrowings" in n or "noncurrent borrowings" in n:
+        if n.startswith(("non current borrowings", "noncurrent borrowings")):
             return "Non-current Borrowings"
         # A row mentioning associates' net profit before tax is not PBT.
-        if "before share of" in n:
+        if n.startswith("profit") and "before share of" in n:
             return None
-        if "before tax" in n and ("profit" in n or "loss" in n):
+        if n.startswith(("profit", "loss")) and "before tax" in n:
             return "Profit Before Tax"
-        if any(x in n for x in (
-            "profit after tax", "net profit after tax", "profit for the period",
-            "profit for the year"
-        )):
+        if n.startswith(("profit after tax", "net profit after tax", "profit for the period",
+                         "profit for the year", "net profit loss after tax")):
             return "Profit After Tax"
         # Specific labels must win before broad aliases.
         rules = [
@@ -619,10 +617,10 @@ def extract_financial_facts(page_results, tables, reporting_period):
             ("Capital Expenditure", ["payments for purchase of property plant and equipment"]),
         ]
         for metric, aliases in rules:
-            if any(normalized(x) in n for x in aliases):
+            if any(n.startswith(normalized(x)) for x in aliases):
                 return metric
         for metric, aliases in METRICS.items():
-            if any(normalized(x) in n for x in aliases):
+            if any(n.startswith(normalized(x)) for x in aliases):
                 return metric
         return None
 
@@ -690,7 +688,9 @@ def extract_financial_facts(page_results, tables, reporting_period):
                 if period == reporting_period and not header:
                     period = reporting_period
                 evidence = f"{label} | {cell} | Column: {header} | Table unit: {table_unit or 'not detected'}"
-                add(metric, cell, page, evidence, "High", period, table_unit, table_currency, table_scope, table_statement)
+                row_unit = "INR/share" if metric == "EPS" else table_unit
+                row_currency = "INR" if metric == "EPS" else table_currency
+                add(metric, cell, page, evidence, "High", period, row_unit, row_currency, table_scope, table_statement)
 
     # Coordinate-based line fallback for tables that pdfplumber collapses into a single cell.
     # Use PyMuPDF word coordinates to group text into visual rows and retain x-position order.
@@ -753,7 +753,8 @@ def extract_financial_facts(page_results, tables, reporting_period):
                 duration_candidates = []
                 duration_re = re.compile(
                     r"\b(three months|3 months|six months|6 months|nine months|9 months|"
-                    r"year ended|twelve months|12 months|half year|half-year|annual|quarter ended)\b",
+                    r"year to date|year-to-date|year ended|twelve months|12 months|"
+                    r"half year|half-year|annual|quarter ended)\b",
                     re.I
                 )
                 for candidate in layout_lines:
@@ -788,6 +789,14 @@ def extract_financial_facts(page_results, tables, reporting_period):
                 balance_section = "noncurrent"
             elif "current liabilities" in normalized_line and "non current liabilities" not in normalized_line:
                 balance_section = "current"
+            # Layout fallback must only accept a financial row label at the
+            # beginning of a visual line. Substring matching turns auditor
+            # narrative such as "... total revenue of Rs..." into fake facts.
+            if page_statement == "Other":
+                continue
+            lower_line = line_text.lower()
+            if re.search(r"\b(as at|year[- ]to[- ]date|respectively|included in|reflects|whose|subsidiaries|auditors|for the quarter)\b", lower_line):
+                continue
             metric = metric_for(line_text)
             # Cash-flow reconciliation rows repeat P&L labels (for example,
             # finance costs and pre-associate profit). They are adjustments,
@@ -838,9 +847,11 @@ def extract_financial_facts(page_results, tables, reporting_period):
                 else:
                     period = reporting_period if len(value_words) == 1 else None
                 if period:
+                    row_unit = "INR/share" if metric == "EPS" else page_unit
+                    row_currency = "INR" if metric == "EPS" else page_currency
                     add(metric, token, page_no, "Layout row: " + line_text,
                         "Medium" if period_anchors else "Low",
-                        period, page_unit, page_currency, page_scope, page_statement)
+                        period, row_unit, row_currency, page_scope, page_statement)
 
     return facts
 
