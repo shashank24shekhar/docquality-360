@@ -1082,7 +1082,7 @@ def save_document(upload, analysis, company, fiscal_year, quarter, reporting_per
         doc_id = cur.lastrowid
         for fact in analysis["facts"]:
             conn.execute("""
-                INSERT INTO financial_facts (
+                INSERT OR IGNORE INTO financial_facts (
                     document_id, company, metric, reported_value, numeric_value,
                     unit, currency, reporting_period, page_number, evidence,
                     confidence, review_status, statement_scope, statement_type, business_segment, created_at
@@ -1477,8 +1477,9 @@ if module == "Upload & Extract":
         key=f"financial_pdf_upload_{st.session_state['upload_widget_version']}"
     )
     uploads = [uploads] if uploads else []
-    if st.session_state.pop("upload_commit_notice", None):
-        st.success("Document committed. You can now select the next PDF.")
+    upload_notice = st.session_state.pop("upload_commit_notice", None)
+    if upload_notice:
+        st.success(upload_notice + " You can now select the next PDF.")
 
     # A Streamlit file_uploader change does not automatically invalidate arbitrary
     # session_state. Without this guard, the previous scan preview can remain visible
@@ -1494,8 +1495,27 @@ if module == "Upload & Extract":
         st.session_state.pop("scan_results", None)
         st.session_state["upload_signature"] = upload_signature
 
+    # Check the exact file hash as soon as a file is selected, before scanning.
+    duplicate_record = None
     if uploads:
-        if st.button("Scan documents", type="primary", use_container_width=True):
+        selected_hash = hashlib.sha256(uploads[0].getvalue()).hexdigest()
+        with db() as conn:
+            duplicate_record = conn.execute(
+                "SELECT id, filename, company, reporting_period FROM documents WHERE source_hash=?",
+                (selected_hash,)
+            ).fetchone()
+        if duplicate_record:
+            st.error(
+                f"Duplicate PDF: already stored as document #{duplicate_record['id']} "
+                f"({duplicate_record['company']} · {duplicate_record['reporting_period']}). "
+                "Remove this file or use Reprocess on the existing document."
+            )
+            st.session_state.pop("scan_results", None)
+        else:
+            st.success("New PDF — no exact duplicate found in the repository.")
+
+    if uploads:
+        if st.button("Scan documents", type="primary", use_container_width=True, disabled=duplicate_record is not None):
             st.session_state["scan_results"] = []
             progress = st.progress(0)
             for index, upload in enumerate(uploads):
@@ -1603,9 +1623,11 @@ if module == "Upload & Extract":
                     else:
                         st.success(f"Document committed as record #{doc_id}. Stage 1 complete.")
                     item["committed"] = True
-                    # A single-file uploader is reset after each commit so the
-                    # next document can be selected immediately without stale state.
-                    st.session_state["upload_commit_notice"] = True
+                    # Keep duplicate and successful-commit feedback distinct.
+                    st.session_state["upload_commit_notice"] = (
+                        f"Duplicate detected: existing document #{doc_id}."
+                        if duplicate else f"New document committed as record #{doc_id}."
+                    )
                     st.session_state["upload_widget_version"] += 1
                     st.session_state.pop("scan_results", None)
                     st.session_state.pop("upload_signature", None)
