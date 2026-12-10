@@ -586,10 +586,10 @@ def extract_financial_facts(page_results, tables, reporting_period):
             value_words = []
             for word in words:
                 token = clean_text(word.get("text", ""))
-                if re.fullmatch(r"\\(?-?\\d[\\d,]*(?:\\.\\d+)?\\)?", token):
+                if re.fullmatch(r"\(?-?\d[\d,]*(?:\.\d+)?\)?", token):
                     value_words.append((float(word["x0"] + word["x1"]) / 2, token))
             if not value_words:
-                value_words = [(None, token) for token in re.findall(r"\\(?-?\\d[\\d,]*(?:\\.\\d+)?\\)?", line_text)]
+                value_words = [(None, token) for token in re.findall(r"\(?-?\d[\d,]*(?:\.\d+)?\)?", line_text)]
             for x_center, token in value_words:
                 if x_center is not None and period_anchors:
                     nearest = min(period_anchors, key=lambda anchor: abs(anchor[0] - x_center))
