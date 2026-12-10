@@ -198,7 +198,8 @@ def init_db():
             ("R&D Expenditure", "Income Statement", "Research and development expenditure.", ["research and development expenditure", "r&d expenditure", "research spend"]),
             ("EBITDA Margin", "Ratio", "EBITDA as a percentage of revenue.", ["ebitda margin"]),
             ("PAT Margin", "Ratio", "Profit after tax as a percentage of revenue.", ["pat margin", "net profit margin"]),
-            ("Gross Margin", "Ratio", "Gross profit as a percentage of revenue.", ["gross margin", "gross profit margin"])
+            ("Gross Margin", "Ratio", "Gross profit as a percentage of revenue.", ["gross margin", "gross profit margin"]),
+            ("Unmapped", "Review", "Source metric could not be mapped automatically.", [])
         ]
         for metric_name, category, description, aliases in canonical_seed:
             conn.execute(
@@ -1106,7 +1107,7 @@ def enrich_company(company):
                 canonical = alias_lookup.get(normalized(fact["metric"]))
                 if not canonical:
                     flags.append("Unmapped metric")
-                    canonical = clean_text(fact["metric"]) or "Unmapped"
+                    canonical = "Unmapped"
                 value, normalized_unit, unit_issue = normalize_financial_value(
                     fact["numeric_value"], fact["unit"], fact["metric"]
                 )
@@ -1710,7 +1711,10 @@ else:
     if not companies:
         st.info("Upload and commit a company document first. The company will appear here automatically.")
     else:
-        company = st.selectbox("Company", companies)
+        default_snapshot_company = st.session_state.get("snapshot_company", companies[0])
+        if default_snapshot_company not in companies:
+            default_snapshot_company = companies[0]
+        company = st.selectbox("Company", companies, index=companies.index(default_snapshot_company))
         with db() as conn:
             docs = pd.read_sql_query(
                 "SELECT id, filename, reporting_period, doc_type, extraction_score, created_at FROM documents WHERE company=? ORDER BY created_at DESC",
