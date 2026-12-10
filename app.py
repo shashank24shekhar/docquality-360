@@ -1310,12 +1310,19 @@ else:
                                "Latest reading": leverage_reading,
                                "Assessment": "Calculated" if net_debt is not None or debt_equity is not None else "Not available",
                                "Basis": "Borrowings less cash, or borrowings ÷ total equity"})
-            operating_cash = latest.get("Operating Cash Flow")
+            cashflow_period = next(
+                (period for period in periods
+                 if period.startswith("H1 ") and model.get(period, {}).get("Operating Cash Flow") is not None),
+                None
+            )
+            operating_cash = (model.get(cashflow_period, {}).get("Operating Cash Flow")
+                              if cashflow_period else latest.get("Operating Cash Flow"))
+            cashflow_label = f"{display_amount(operating_cash)} · {cashflow_period}" if cashflow_period else display_amount(operating_cash)
             indicators.append({"Dimension": "Cash flow", "Indicator": "Operating cash flow",
-                               "Latest reading": display_amount(operating_cash),
+                               "Latest reading": cashflow_label,
                                "Assessment": ("Positive" if operating_cash is not None and operating_cash > 0 else
                                               ("Negative" if operating_cash is not None else "Not available")),
-                               "Basis": "Reported operating cash flow; negative values need context and period comparison"})
+                               "Basis": "Reported year-to-date cash flow; shown separately from quarterly income-statement values"})
             rd = latest.get("R&D Expenditure")
             rd_ratio = rd / revenue * 100 if rd is not None and revenue not in (None, 0) else None
             indicators.append({"Dimension": "Innovation", "Indicator": "R&D investment",
