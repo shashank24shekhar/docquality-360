@@ -118,6 +118,19 @@ def init_db():
                 FOREIGN KEY(document_id) REFERENCES documents(id)
             )
         """)
+        # Existing workspaces may contain the previous documents schema.
+        # Add new columns in place; never drop the user's prior document records.
+        document_columns = {row["name"] for row in conn.execute("PRAGMA table_info(documents)")}
+        migrations = {
+            "stored_path": "TEXT", "fiscal_year": "TEXT", "quarter": "TEXT",
+            "reporting_period": "TEXT", "extraction_method": "TEXT",
+            "company_evidence": "TEXT", "period_evidence": "TEXT",
+            "metadata_json": "TEXT", "extracted_text": "TEXT", "tables_json": "TEXT",
+            "extraction_score": "INTEGER", "source_hash": "TEXT", "created_at": "TEXT",
+        }
+        for column, column_type in migrations.items():
+            if column not in document_columns:
+                conn.execute(f"ALTER TABLE documents ADD COLUMN {column} {column_type}")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_company ON documents(company)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_facts_company_period ON financial_facts(company, reporting_period)")
 
@@ -675,6 +688,18 @@ else:
             latest["Health indicator"] = latest.apply(
                 lambda r: company_health_status(r["metric"], r["numeric_value"]), axis=1
             )
+            margin_signals = latest[latest["metric"].isin(["EBITDA Margin", "PAT Margin"])]["Health indicator"].tolist()
+            usable_signals = [x for x in margin_signals if x in ("Green", "Amber", "Red")]
+            if not usable_signals:
+                overall_health = "Not enough data"
+            elif "Red" in usable_signals:
+                overall_health = "Red"
+            elif "Amber" in usable_signals:
+                overall_health = "Amber"
+            else:
+                overall_health = "Green"
+            st.metric("Indicative company health", overall_health)
+            st.caption("Overall signal uses available EBITDA and PAT margin indicators only; it is provisional until thresholds are approved by sector.")
             show = latest[["metric", "reported_value", "unit", "currency", "reporting_period",
                            "Health indicator", "confidence", "review_status", "filename"]].rename(columns={
                 "metric": "Metric", "reported_value": "Reported value", "unit": "Unit",
