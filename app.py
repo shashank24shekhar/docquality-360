@@ -422,7 +422,7 @@ def period_candidates(filename, metadata, pages):
                     found.append({
                         "period": detected,
                         "source": "Opening statement heading",
-                        "weight": 100,
+                        "weight": 250,
                         "evidence": clean_text(line),
                     })
     patterns = [
