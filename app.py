@@ -144,6 +144,7 @@ def init_db():
         conn.execute("CREATE INDEX IF NOT EXISTS idx_facts_company_period ON financial_facts(company, reporting_period)")
 
         # Canonicalize period labels and enforce one fact per document/metric/period.
+        conn.execute("DROP INDEX IF EXISTS uq_fact_document_metric_period")
         fact_rows = conn.execute(
             "SELECT id, document_id, metric, reporting_period, confidence, statement_scope, statement_type FROM financial_facts ORDER BY id"
         ).fetchall()
@@ -536,7 +537,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
             scope = "Unknown"
         if "cash flow" in text:
             statement = "Cash Flow"
-        elif "balance sheet" in text or "assets and liabilities" in text:
+        elif "balance sheet" in text or "assets and liabilities" in text or "assets liabilities" in text:
             statement = "Balance Sheet"
         elif "profit and loss" in text or "statement of profit" in text or "statement of income" in text:
             statement = "Income Statement"
@@ -934,6 +935,23 @@ def fact_value(frame, metric, period):
     """Return one reviewed numeric fact for an exact metric/period pair."""
     rows = frame[(frame["metric"] == metric) &
                  (frame["reporting_period"] == period)].copy()
+    statement_map = {
+        "Revenue": "Income Statement", "Total Income": "Income Statement",
+        "Profit Before Tax": "Income Statement", "Profit After Tax": "Income Statement",
+        "EPS": "Income Statement", "Finance Costs": "Income Statement", "EBITDA": "Income Statement",
+        "Total Assets": "Balance Sheet", "Current Assets": "Balance Sheet",
+        "Total Equity": "Balance Sheet", "Total Liabilities": "Balance Sheet",
+        "Current Liabilities": "Balance Sheet", "Current Borrowings": "Balance Sheet",
+        "Non-current Borrowings": "Balance Sheet", "Borrowings": "Balance Sheet",
+        "Cash & Cash Equivalents": "Balance Sheet",
+        "Operating Cash Flow": "Cash Flow", "Depreciation & Amortisation": "Cash Flow",
+        "Cash Generated from Operations": "Cash Flow", "Capital Expenditure": "Cash Flow",
+    }
+    expected_statement = statement_map.get(metric)
+    if expected_statement and "statement_type" in rows.columns:
+        typed = rows[rows["statement_type"] == expected_statement]
+        if not typed.empty:
+            rows = typed
     if rows.empty:
         return None
     rows["confidence_rank"] = rows["confidence"].map({"High": 3, "Medium": 2, "Low": 1}).fillna(0)
@@ -1290,6 +1308,14 @@ else:
             st.info("No financial facts have been extracted for this company yet.")
         else:
             facts["created_at"] = facts["document_created_at"].fillna(facts["created_at"])
+            if "statement_scope" in facts.columns:
+                available_scopes = [s for s in ["Consolidated", "Standalone", "Unknown"]
+                                    if s in facts["statement_scope"].fillna("Unknown").unique()]
+                preferred_scope = "Consolidated" if "Consolidated" in available_scopes else available_scopes[0]
+                selected_scope = st.selectbox("Statement scope", available_scopes,
+                                              index=available_scopes.index(preferred_scope))
+                facts = facts[facts["statement_scope"].fillna("Unknown") == selected_scope].copy()
+                st.caption(f"Showing {selected_scope.lower()} financial statements only.")
             model, periods = company_financial_model(facts)
             # Headline scorecard must use the latest standalone quarter, not a
             # cumulative H1 or full-year period that happens to sort later.
@@ -1510,11 +1536,15 @@ else:
                 detail = facts.copy()
                 detail["Period order"] = detail["reporting_period"].apply(period_sort_key)
                 detail = detail.sort_values(["Period order", "metric"], ascending=[False, True])
-                show = detail[["metric", "reported_value", "unit", "currency", "reporting_period",
-                               "confidence", "review_status", "filename"]].rename(columns={
+                detail_columns = ["metric", "reported_value", "unit", "currency", "reporting_period",
+                                   "statement_scope", "statement_type", "confidence", "review_status", "filename"]
+                detail_columns = [col for col in detail_columns if col in detail.columns]
+                show = detail[detail_columns].rename(columns={
                     "metric": "Metric", "reported_value": "Reported value", "unit": "Unit",
-                    "currency": "Currency", "reporting_period": "Period", "confidence": "Confidence",
-                    "review_status": "Review status", "filename": "Source document"
+                    "currency": "Currency", "reporting_period": "Period",
+                    "statement_scope": "Scope", "statement_type": "Statement",
+                    "confidence": "Confidence", "review_status": "Review status",
+                    "filename": "Source document"
                 })
                 st.dataframe(show, use_container_width=True, hide_index=True)
                 chosen = st.selectbox("Inspect source evidence", facts.index,
