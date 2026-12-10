@@ -14,6 +14,13 @@ import plotly.express as px
 import streamlit as st
 
 from period_utils import period_from_header as indian_period_from_header
+from financial_document_engine import (
+    classify_scope as engine_classify_scope,
+    classify_statement as engine_classify_statement,
+    detect_business_segment,
+    detect_currency_unit,
+    period_basis,
+)
 
 try:
     import pdfplumber
@@ -624,28 +631,8 @@ def extract_financial_facts(page_results, tables, reporting_period):
         # Use date + duration semantics; filename/document period is only fallback.
         return indian_period_from_header(header, fallback)
 
-    def classify_statement_context(context):
-        text = normalized(context)
-        # A PDF page may contain a standalone table followed by notes that
-        # mention consolidated results (or vice versa). The first statement
-        # heading on the page is the local context for the table.
-        standalone_pos = text.find("standalone")
-        consolidated_pos = text.find("consolidated")
-        if standalone_pos >= 0 and (consolidated_pos < 0 or standalone_pos < consolidated_pos):
-            scope = "Standalone"
-        elif consolidated_pos >= 0:
-            scope = "Consolidated"
-        else:
-            scope = "Unknown"
-        if "cash flow" in text:
-            statement = "Cash Flow"
-        elif "balance sheet" in text or "assets and liabilities" in text or "assets liabilities" in text:
-            statement = "Balance Sheet"
-        elif "profit and loss" in text or "statement of profit" in text or "statement of income" in text:
-            statement = "Income Statement"
-        else:
-            statement = "Other"
-        return scope, statement
+    def classify_statement_context(context, metric=None):
+        return engine_classify_scope(context), engine_classify_statement(context, metric)
 
     def add(metric, value, page, evidence, confidence, period, unit=None, currency=None,
             statement_scope="Unknown", statement_type="Other", business_segment="Unknown"):
@@ -654,8 +641,9 @@ def extract_financial_facts(page_results, tables, reporting_period):
         if numeric is None:
             return
         ev = clean_text(evidence)
-        inferred_currency = currency or ("INR" if re.search(r"\b(rs\.?|inr|₹)\b", ev, re.I) else None)
-        inferred_unit = unit or ("Crores" if re.search(r"\b(rs\.?\s*in\s*crores?|in\s*crores?)\b", ev, re.I) else None)
+        detected_currency, detected_unit = detect_currency_unit(ev)
+        inferred_currency = currency or detected_currency
+        inferred_unit = unit or detected_unit
         canonical_period = canonical_reporting_period(period or reporting_period)
         key = (metric, canonical_period, statement_scope, statement_type, business_segment)
         if key in seen:
@@ -771,18 +759,9 @@ def extract_financial_facts(page_results, tables, reporting_period):
             [clean_text(table.get("page_context", ""))] +
             [clean_text(cell) for row in rows[:5] for cell in row if cell]
         )
-        unit_match = re.search(
-            r"(?:rs\.?|inr|₹)\s*(?:in\s*)?(crores?|lakhs?|millions?|billions?)|\bin\s+(crores?|lakhs?|millions?|billions?)",
-            unit_context, re.I
-        )
-        unit_token = next((g for g in unit_match.groups() if g), "") if unit_match else ""
-        unit_names = {
-            "crore": "Crores", "crores": "Crores", "lakh": "Lakhs", "lakhs": "Lakhs",
-            "million": "Millions", "millions": "Millions", "billion": "Billions", "billions": "Billions",
-        }
-        table_unit = unit_names.get(unit_token.lower()) if unit_token else None
-        table_currency = "INR" if table_unit or re.search(r"\b(inr|rupees|rs\.?)\b|₹", unit_context, re.I) else None
+        table_currency, table_unit = detect_currency_unit(unit_context)
         table_scope, table_statement = classify_statement_context(unit_context)
+        table_segment = detect_business_segment(unit_context)
 
         expanded_rows = []
         for original_row in rows:
@@ -823,7 +802,11 @@ def extract_financial_facts(page_results, tables, reporting_period):
                 evidence = f"{label} | {cell} | Column: {header} | Table unit: {table_unit or 'not detected'}"
                 row_unit = "INR/share" if metric == "EPS" else table_unit
                 row_currency = "INR" if metric == "EPS" else table_currency
-                add(metric, cell, page, evidence, "High", period, row_unit, row_currency, table_scope, table_statement)
+                effective_statement = table_statement
+                if effective_statement == "Other":
+                    effective_statement = classify_statement_context(unit_context, metric)[1]
+                add(metric, cell, page, evidence, "High", period, row_unit, row_currency,
+                    table_scope, effective_statement, table_segment)
 
     # Coordinate-based line fallback for tables that pdfplumber collapses into a single cell.
     # Use PyMuPDF word coordinates to group text into visual rows and retain x-position order.
@@ -834,27 +817,10 @@ def extract_financial_facts(page_results, tables, reporting_period):
         if not lines:
             lines = [clean_text(x) for x in page_data["text"].splitlines()]
         page_context = " ".join([page_data.get("text", "")] + lines[:15])
-        page_unit_match = re.search(
-            r"(?:rs\.?|inr|₹)\s*(?:in\s*)?(crores?|lakhs?|millions?|billions?)|\bin\s+(crores?|lakhs?|millions?|billions?)",
-            page_context, re.I
-        )
-        unit_token = next((g for g in page_unit_match.groups() if g), "") if page_unit_match else ""
-        page_unit = {
-            "crore": "Crores", "crores": "Crores", "lakh": "Lakhs", "lakhs": "Lakhs",
-            "million": "Millions", "millions": "Millions", "billion": "Billions", "billions": "Billions",
-        }.get(unit_token.lower()) if unit_token else None
-        page_currency = "INR" if page_unit or re.search(r"\b(inr|rupees|rs\.?)\b|₹", page_context, re.I) else None
+        page_currency, page_unit = detect_currency_unit(page_context)
         page_scope, page_statement = classify_statement_context(page_context)
-        # Segment headings can sit above a table or in a page banner.
-        page_intro = normalized("\n".join((page_data.get("text") or "").splitlines()[:24]))
-        if re.search(r"\b(base business|base revenue)\b", page_intro):
-            page_segment = "Base Business"
-        elif re.search(r"\b(ibuprofen business|ibuprofen revenue)\b", page_intro):
-            page_segment = "Ibuprofen"
-        elif re.search(r"\b(overall performance|overall revenue|overall business)\b", page_intro):
-            page_segment = "Overall"
-        else:
-            page_segment = "Unknown"
+        page_intro = normalized("\\n".join((page_data.get("text") or "").splitlines()[:24]))
+        page_segment = detect_business_segment(page_intro)
         page_is_cashflow = "cash flow from operating activities" in page_context.lower()
         existing_metric_periods = {(f["metric"], f["period"]) for f in facts if f["page"] == page_no}
 
