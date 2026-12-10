@@ -1618,15 +1618,30 @@ if module == "Upload & Extract":
                         item["upload"], item, item["company_confirmed"],
                         fiscal_year, quarter, clean_text(period_value), doc_type
                     )
+                    with db() as conn:
+                        saved_fact_count = conn.execute(
+                            "SELECT COUNT(*) FROM financial_facts WHERE document_id=?",
+                            (doc_id,)
+                        ).fetchone()[0]
                     if duplicate:
-                        st.warning(f"Already uploaded: document record #{doc_id}. No duplicate was created.")
+                        st.warning(
+                            f"Duplicate detected: existing document #{doc_id}. "
+                            f"It already contains {saved_fact_count:,} extracted financial records; "
+                            "no new document or facts were created."
+                        )
                     else:
-                        st.success(f"Document committed as record #{doc_id}. Stage 1 complete.")
+                        st.success(
+                            f"Upload successful — document #{doc_id} committed. "
+                            f"{saved_fact_count:,} financial records saved."
+                        )
                     item["committed"] = True
-                    # Keep duplicate and successful-commit feedback distinct.
+                    # Preserve the actual result and record count across the uploader reset.
                     st.session_state["upload_commit_notice"] = (
-                        f"Duplicate detected: existing document #{doc_id}."
-                        if duplicate else f"New document committed as record #{doc_id}."
+                        f"Duplicate PDF — existing document #{doc_id}; "
+                        f"{saved_fact_count:,} financial records already stored."
+                        if duplicate else
+                        f"Successfully committed document #{doc_id}: "
+                        f"{saved_fact_count:,} financial records processed and saved."
                     )
                     st.session_state["upload_widget_version"] += 1
                     st.session_state.pop("scan_results", None)
