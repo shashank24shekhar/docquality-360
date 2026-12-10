@@ -114,6 +114,8 @@ def init_db():
                 evidence TEXT,
                 confidence TEXT,
                 review_status TEXT DEFAULT 'Pending review',
+                statement_scope TEXT DEFAULT 'Unknown',
+                statement_type TEXT DEFAULT 'Other',
                 created_at TEXT,
                 FOREIGN KEY(document_id) REFERENCES documents(id)
             )
@@ -131,12 +133,19 @@ def init_db():
         for column, column_type in migrations.items():
             if column not in document_columns:
                 conn.execute(f"ALTER TABLE documents ADD COLUMN {column} {column_type}")
+        fact_columns = {row["name"] for row in conn.execute("PRAGMA table_info(financial_facts)")}
+        for column, column_type in {
+            "statement_scope": "TEXT DEFAULT 'Unknown'",
+            "statement_type": "TEXT DEFAULT 'Other'",
+        }.items():
+            if column not in fact_columns:
+                conn.execute(f"ALTER TABLE financial_facts ADD COLUMN {column} {column_type}")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_company ON documents(company)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_facts_company_period ON financial_facts(company, reporting_period)")
 
         # Canonicalize period labels and enforce one fact per document/metric/period.
         fact_rows = conn.execute(
-            "SELECT id, document_id, metric, reporting_period, confidence FROM financial_facts ORDER BY id"
+            "SELECT id, document_id, metric, reporting_period, confidence, statement_scope, statement_type FROM financial_facts ORDER BY id"
         ).fetchall()
         def _period_key(value):
             label = re.sub(r"\s+", " ", str(value or "").strip().upper())
@@ -162,7 +171,7 @@ def init_db():
         for row in fact_rows:
             canonical = _period_key(row["reporting_period"])
             conn.execute("UPDATE financial_facts SET reporting_period=? WHERE id=?", (canonical, row["id"]))
-            grouped.setdefault((row["document_id"], row["metric"], canonical), []).append(row)
+            grouped.setdefault((row["document_id"], row["metric"], canonical, row["statement_scope"] or "Unknown", row["statement_type"] or "Other"), []).append(row)
         rank = {"HIGH": 3, "MEDIUM": 2, "LOW": 1}
         for duplicates in grouped.values():
             if len(duplicates) > 1:
@@ -181,9 +190,10 @@ def init_db():
                     "DELETE FROM financial_facts WHERE id=?",
                     [(row["id"],) for row in duplicates if row["id"] != winner["id"]]
                 )
+        conn.execute("DROP INDEX IF EXISTS uq_fact_document_metric_period")
         conn.execute("""
-            CREATE UNIQUE INDEX IF NOT EXISTS uq_fact_document_metric_period
-            ON financial_facts(document_id, metric, reporting_period)
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_fact_document_metric_period_scope_statement
+            ON financial_facts(document_id, metric, reporting_period, statement_scope, statement_type)
         """)
 
 
@@ -516,7 +526,26 @@ def extract_financial_facts(page_results, tables, reporting_period):
         quarter = ((month_number - 4) % 12) // 3 + 1
         return f"Q{quarter} {fy}"
 
-    def add(metric, value, page, evidence, confidence, period, unit=None, currency=None):
+    def classify_statement_context(context):
+        text = normalized(context)
+        if "standalone" in text and "consolidated" not in text:
+            scope = "Standalone"
+        elif "consolidated" in text:
+            scope = "Consolidated"
+        else:
+            scope = "Unknown"
+        if "cash flow" in text:
+            statement = "Cash Flow"
+        elif "balance sheet" in text or "assets and liabilities" in text:
+            statement = "Balance Sheet"
+        elif "profit and loss" in text or "statement of profit" in text or "statement of income" in text:
+            statement = "Income Statement"
+        else:
+            statement = "Other"
+        return scope, statement
+
+    def add(metric, value, page, evidence, confidence, period, unit=None, currency=None,
+            statement_scope="Unknown", statement_type="Other"):
         raw = clean_text(value)
         numeric = parse_number(raw)
         if numeric is None:
@@ -525,10 +554,10 @@ def extract_financial_facts(page_results, tables, reporting_period):
         inferred_currency = currency or ("INR" if re.search(r"\b(rs\.?|inr|₹)\b", ev, re.I) else None)
         inferred_unit = unit or ("Crores" if re.search(r"\b(rs\.?\s*in\s*crores?|in\s*crores?)\b", ev, re.I) else None)
         canonical_period = canonical_reporting_period(period or reporting_period)
-        key = (metric, canonical_period)
+        key = (metric, canonical_period, statement_scope, statement_type)
         if key in seen:
             existing = next((item for item in facts
-                             if (item["metric"], item["period"]) == key), None)
+                             if (item["metric"], item["period"], item.get("statement_scope", "Unknown"), item.get("statement_type", "Other")) == key), None)
             if existing and abs(existing["numeric_value"] - numeric) > 0.000001:
                 # Coordinate-aware row reconstruction is more reliable than a
                 # flattened table when column headers span multiple rows.
@@ -553,6 +582,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
             "unit": inferred_unit, "currency": inferred_currency,
             "period": canonical_period, "page": page,
             "evidence": ev[:600], "confidence": confidence,
+            "statement_scope": statement_scope, "statement_type": statement_type,
             "review_status": "Pending review",
         })
 
@@ -640,6 +670,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
         }
         table_unit = unit_names.get(unit_token.lower()) if unit_token else None
         table_currency = "INR" if table_unit or re.search(r"\b(inr|rupees|rs\.?)\b|₹", unit_context, re.I) else None
+        table_scope, table_statement = classify_statement_context(unit_context)
 
         expanded_rows = []
         for original_row in rows:
@@ -668,7 +699,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
                 if period == reporting_period and not header:
                     period = reporting_period
                 evidence = f"{label} | {cell} | Column: {header} | Table unit: {table_unit or 'not detected'}"
-                add(metric, cell, page, evidence, "High", period, table_unit, table_currency)
+                add(metric, cell, page, evidence, "High", period, table_unit, table_currency, table_scope, table_statement)
 
     # Coordinate-based line fallback for tables that pdfplumber collapses into a single cell.
     # Use PyMuPDF word coordinates to group text into visual rows and retain x-position order.
@@ -689,6 +720,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
             "million": "Millions", "millions": "Millions", "billion": "Billions", "billions": "Billions",
         }.get(unit_token.lower()) if unit_token else None
         page_currency = "INR" if page_unit or re.search(r"\b(inr|rupees|rs\.?)\b|₹", page_context, re.I) else None
+        page_scope, page_statement = classify_statement_context(page_context)
         existing_metric_periods = {(f["metric"], f["period"]) for f in facts if f["page"] == page_no}
 
         # Build period anchors from date-bearing visual header rows. The x-position
@@ -800,7 +832,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
                 if period:
                     add(metric, token, page_no, "Layout row: " + line_text,
                         "Medium" if period_anchors else "Low",
-                        period, page_unit, page_currency)
+                        period, page_unit, page_currency, page_scope, page_statement)
 
     return facts
 
@@ -847,13 +879,15 @@ def save_document(upload, analysis, company, fiscal_year, quarter, reporting_per
                 INSERT INTO financial_facts (
                     document_id, company, metric, reported_value, numeric_value,
                     unit, currency, reporting_period, page_number, evidence,
-                    confidence, review_status, created_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    confidence, review_status, statement_scope, statement_type, created_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """, (
                 doc_id, company, fact["metric"], fact["reported_value"],
                 fact["numeric_value"], fact["unit"], fact["currency"],
                 fact.get("period") or reporting_period, fact["page"], fact["evidence"],
-                fact["confidence"], fact.get("review_status", "Pending review"), datetime.now().isoformat(timespec="seconds")
+                fact["confidence"], fact.get("review_status", "Pending review"),
+                fact.get("statement_scope", "Unknown"), fact.get("statement_type", "Other"),
+                datetime.now().isoformat(timespec="seconds")
             ))
         return int(doc_id), False
 
