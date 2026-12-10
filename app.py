@@ -20,7 +20,7 @@ from financial_document_engine import (
     detect_business_segment,
     detect_business_segments,
     detect_currency_unit,
-    period_basis,
+    scale_to_millions,
 )
 
 try:
@@ -1098,19 +1098,10 @@ def normalize_financial_value(value, unit, metric):
         return float(value), unit or "per share", None
     if any(token in label for token in ["share", "units", "number"]):
         return float(value), unit, None
-    if any(token in label for token in ["crore", "crores"]):
-        factor = 1.0
-    elif any(token in label for token in ["lakh", "lakhs"]):
-        factor = 0.01
-    elif "billion" in label:
-        factor = 1000.0
-    elif "million" in label:
-        factor = 1.0
-    elif "thousand" in label:
-        factor = 0.001
-    else:
+    normalized_value = scale_to_millions(float(value), unit)
+    if normalized_value is None:
         return None, "Millions", "Monetary scale not explicit; needs validation"
-    return float(value) * factor, "Millions", None
+    return normalized_value, "Millions", None
 
 
 def build_enrichment_summary(company, processed, issues):
