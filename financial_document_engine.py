@@ -62,20 +62,21 @@ def classify_statement(context: object, metric: Optional[str] = None) -> str:
     return "Other"
 
 
-def detect_business_segment(*contexts: object) -> str:
-    """Extract common explicit segment labels without assuming company-specific names."""
+def detect_business_segments(*contexts: object):
+    """Return every explicitly named segment found in the supplied context."""
     text = re.sub(r"\s+", " ", " ".join(str(x or "") for x in contexts)).lower()
-    # Keep this intentionally conservative: only return a segment when the
-    # document labels it explicitly as a business/segment/division.
     patterns = [
         (r"\bbase business(?:\s*\([^)]*\))?\b", "Base Business"),
         (r"\bibuprofen business\b|\bibuprofen segment\b", "Ibuprofen"),
         (r"\boverall business\b|\boverall performance\b", "Overall"),
     ]
-    for pattern, label in patterns:
-        if re.search(pattern, text):
-            return label
-    return "Unknown"
+    return [label for pattern, label in patterns if re.search(pattern, text)]
+
+
+def detect_business_segment(*contexts: object) -> str:
+    """Return a segment only when context identifies exactly one segment."""
+    found = detect_business_segments(*contexts)
+    return found[0] if len(found) == 1 else "Unknown"
 
 
 def period_basis(period: object) -> str:
