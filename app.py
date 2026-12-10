@@ -935,23 +935,9 @@ def fact_value(frame, metric, period):
     """Return the best statement-aligned fact for an exact metric/period pair."""
     rows = frame[(frame["metric"] == metric) &
                  (frame["reporting_period"] == period)].copy()
-    statement_map = {
-        "Revenue": "Income Statement", "Total Income": "Income Statement",
-        "Profit Before Tax": "Income Statement", "Profit After Tax": "Income Statement",
-        "EPS": "Income Statement", "Finance Costs": "Income Statement", "EBITDA": "Income Statement",
-        "Total Assets": "Balance Sheet", "Current Assets": "Balance Sheet",
-        "Total Equity": "Balance Sheet", "Total Liabilities": "Balance Sheet",
-        "Current Liabilities": "Balance Sheet", "Current Borrowings": "Balance Sheet",
-        "Non-current Borrowings": "Balance Sheet", "Borrowings": "Balance Sheet",
-        "Cash & Cash Equivalents": "Balance Sheet",
-        "Operating Cash Flow": "Cash Flow", "Depreciation & Amortisation": "Cash Flow",
-        "Cash Generated from Operations": "Cash Flow", "Capital Expenditure": "Cash Flow",
-    }
-    expected_statement = statement_map.get(metric)
-    if expected_statement and "statement_type" in rows.columns:
-        typed = rows[rows["statement_type"] == expected_statement]
-        if not typed.empty:
-            rows = typed
+    # Statement-type tags are retained as provenance, but are not used as a
+    # hard filter: page-level classification can see multiple sections on one
+    # page and may mislabel an otherwise valid table row.
     if rows.empty:
         return None
     rows["confidence_rank"] = rows["confidence"].map({"High": 3, "Medium": 2, "Low": 1}).fillna(0)
@@ -1309,13 +1295,37 @@ else:
         else:
             facts["created_at"] = facts["document_created_at"].fillna(facts["created_at"])
             if "statement_scope" in facts.columns:
-                available_scopes = [s for s in ["Consolidated", "Standalone", "Unknown"]
-                                    if s in facts["statement_scope"].fillna("Unknown").unique()]
-                preferred_scope = "Consolidated" if "Consolidated" in available_scopes else available_scopes[0]
-                selected_scope = st.selectbox("Statement scope", available_scopes,
-                                              index=available_scopes.index(preferred_scope))
-                facts = facts[facts["statement_scope"].fillna("Unknown") == selected_scope].copy()
-                st.caption(f"Showing {selected_scope.lower()} financial statements only.")
+                available_scopes = facts["statement_scope"].fillna("Unknown").unique().tolist()
+                options = []
+                if "Consolidated" in available_scopes:
+                    options.append("Consolidated")
+                if "Standalone" in available_scopes:
+                    options.append("Standalone")
+                if "Consolidated" in available_scopes and "Unknown" in available_scopes:
+                    options.append("Consolidated + Unknown (provisional)")
+                if "Unknown" in available_scopes:
+                    options.append("Unknown only")
+                if not options:
+                    options = ["All available"]
+                preferred_scope = ("Consolidated + Unknown (provisional)"
+                                   if "Consolidated + Unknown (provisional)" in options
+                                   else ("Consolidated" if "Consolidated" in options else options[0]))
+                selected_scope = st.selectbox("Statement scope", options,
+                                              index=options.index(preferred_scope))
+                if selected_scope == "Consolidated":
+                    facts = facts[facts["statement_scope"].fillna("Unknown") == "Consolidated"].copy()
+                    st.caption("Showing consolidated facts only.")
+                elif selected_scope == "Standalone":
+                    facts = facts[facts["statement_scope"].fillna("Unknown") == "Standalone"].copy()
+                    st.caption("Showing standalone facts only.")
+                elif selected_scope == "Consolidated + Unknown (provisional)":
+                    facts = facts[facts["statement_scope"].fillna("Unknown").isin(["Consolidated", "Unknown"])].copy()
+                    st.caption("Showing consolidated facts plus unclassified facts provisionally. Verify the scope in detailed evidence.")
+                    st.warning("Some unclassified values are included to improve coverage. Confirm they belong to the consolidated statements before relying on them.")
+                elif selected_scope == "Unknown only":
+                    facts = facts[facts["statement_scope"].fillna("Unknown") == "Unknown"].copy()
+                    st.caption("Showing unclassified facts only; verify scope before relying on them.")
+
             model, periods = company_financial_model(facts)
             # Headline scorecard must use the latest standalone quarter, not a
             # cumulative H1 or full-year period that happens to sort later.
@@ -1406,7 +1416,7 @@ else:
                                        "Calculated as reported EBITDA divided by revenue for the same reporting period."))
                 metric_card("PAT Margin", f"{pat_margin:.1f}%" if pat_margin is not None else None,
                             help_text="Calculated from PAT divided by revenue for the same reporting period.")
-            st.caption("Headline values use reviewed facts only. Ratios are calculated only from period-aligned inputs; unavailable inputs are not estimated.")
+            st.caption("Headline values use reviewed facts and, where selected, unclassified facts provisionally. Ratios are calculated only from period-aligned inputs; unavailable inputs are not estimated.")
 
             st.divider()
             st.subheader("Financial health indicators")
