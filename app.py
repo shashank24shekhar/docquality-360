@@ -773,7 +773,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
                 duration_re = re.compile(
                     r"\b(three months|3 months|six months|6 months|nine months|9 months|"
                     r"year to date|year-to-date|year ended|twelve months|12 months|"
-                    r"half year|half-year|annual|quarter ended|period ended)\b",
+                    r"half year|half-year|annual|quarter ended|period ended|as at)\b",
                     re.I
                 )
                 for candidate in layout_lines:
