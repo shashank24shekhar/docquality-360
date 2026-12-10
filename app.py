@@ -1365,7 +1365,7 @@ elif module == "Document Management":
     if docs.empty:
         st.info("The repository is already empty.")
     else:
-        cols = ["id", "filename", "company", "reporting_period", "doc_type", "created_at"]
+        cols = ["id", "filename", "company", "reporting_period", "doc_type", "extraction_score", "created_at"]
         st.dataframe(docs[cols], use_container_width=True, hide_index=True)
         selected_id = st.selectbox(
             "Select a document to delete",
