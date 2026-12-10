@@ -20,6 +20,7 @@ class FinancialDocumentEngineTests(unittest.TestCase):
         self.assertEqual(classify_scope("Statement of Standalone Financial Results"), "Standalone")
         self.assertEqual(classify_scope("Statement of Consolidated Financial Results"), "Consolidated")
         self.assertEqual(classify_scope("Quarterly financial highlights"), "Unknown")
+        self.assertEqual(classify_scope("Standalone results followed by consolidated results"), "Unknown")
 
     def test_statement_type_metric_fallback(self):
         self.assertEqual(classify_statement("", "Total Assets"), "Balance Sheet")
