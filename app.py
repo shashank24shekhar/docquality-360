@@ -1607,7 +1607,7 @@ elif module == "Home":
             st.session_state["snapshot_company"] = chosen_company
             st.session_state["pending_workspace"] = "Company Snapshot"
             st.rerun()
-        if c2.button("Enrich & Update", type="primary", use_container_width=True):
+        if c2.button("Enrich & Update", use_container_width=True):
             st.session_state["enrich_company"] = chosen_company
             st.session_state["pending_workspace"] = "Enrich & Update"
             st.rerun()
@@ -1685,6 +1685,116 @@ elif module == "Home":
             st.session_state.pop("scan_results", None)
             st.success("Workspace reset.")
             st.rerun()
+
+
+    # Home performance dashboard: current repository state, not claimed accuracy.
+    if not docs.empty:
+        st.divider()
+        st.header("📈 DocQuality Performance Dashboard")
+        st.caption("Track processing volume and the measurable contribution of extraction and enrichment. Accuracy requires human-verified ground truth and is not inferred from processing counts.")
+
+        filter_col1, filter_col2 = st.columns([1, 1])
+        dashboard_companies = ["All companies"] + sorted(docs["company"].dropna().unique().tolist())
+        with filter_col1:
+            dashboard_company = st.selectbox("Dashboard scope", dashboard_companies, key="home_dashboard_company")
+        dashboard_periods = ["All periods"] + sorted(
+            docs["reporting_period"].dropna().unique().tolist(), key=period_sort_key, reverse=True
+        )
+        with filter_col2:
+            dashboard_period = st.selectbox("Reporting period", dashboard_periods, key="home_dashboard_period")
+
+        dashboard_docs = docs.copy()
+        if dashboard_company != "All companies":
+            dashboard_docs = dashboard_docs[dashboard_docs["company"] == dashboard_company]
+        if dashboard_period != "All periods":
+            dashboard_docs = dashboard_docs[dashboard_docs["reporting_period"] == dashboard_period]
+        selected_doc_ids = [int(x) for x in dashboard_docs["id"].tolist()]
+
+        if selected_doc_ids:
+            placeholders = ",".join("?" for _ in selected_doc_ids)
+            with db() as conn:
+                dashboard_facts = pd.read_sql_query(
+                    f"""SELECT f.id AS fact_id, f.document_id, f.metric AS extracted_metric,
+                               e.canonical_metric, e.normalized_value, e.normalized_unit,
+                               e.validation_flags, e.mapping_status, e.enriched_at
+                        FROM financial_facts f
+                        LEFT JOIN enriched_financial_facts e ON e.raw_fact_id=f.id
+                        WHERE f.document_id IN ({placeholders})""",
+                    conn, params=tuple(selected_doc_ids)
+                )
+            raw_count = int(dashboard_facts["fact_id"].nunique()) if not dashboard_facts.empty else 0
+            enriched_count = int(dashboard_facts["canonical_metric"].notna().sum()) if raw_count else 0
+            mapped_count = int((dashboard_facts["canonical_metric"].notna() &
+                                (dashboard_facts["canonical_metric"] != "Unmapped")).sum()) if raw_count else 0
+            normalized_count = int(dashboard_facts["normalized_value"].notna().sum()) if raw_count else 0
+
+            def has_validation_flags(value):
+                if pd.isna(value) or not str(value).strip():
+                    return False
+                try:
+                    parsed = json.loads(value)
+                    return bool(parsed)
+                except (TypeError, ValueError):
+                    return bool(str(value).strip())
+
+            flagged_count = int(dashboard_facts["validation_flags"].apply(has_validation_flags).sum()) if raw_count else 0
+            map_rate = mapped_count / raw_count * 100 if raw_count else 0
+            norm_rate = normalized_count / raw_count * 100 if raw_count else 0
+            flag_rate = flagged_count / enriched_count * 100 if enriched_count else 0
+            avg_extraction_score = pd.to_numeric(dashboard_docs["extraction_score"], errors="coerce").dropna()
+            avg_score_label = f"{avg_extraction_score.mean():.0f}/100" if not avg_extraction_score.empty else "—"
+
+            k1, k2, k3, k4, k5 = st.columns(5)
+            k1.metric("Documents uploaded", len(dashboard_docs))
+            k2.metric("Facts extracted", f"{raw_count:,}")
+            k3.metric("Facts mapped", f"{mapped_count:,}", f"{map_rate:.1f}% of extracted")
+            k4.metric("Values normalised", f"{normalized_count:,}", f"{norm_rate:.1f}% of extracted")
+            k5.metric("Facts flagged", f"{flagged_count:,}", f"{flag_rate:.1f}% of enriched" if enriched_count else None)
+
+            chart_left, chart_right = st.columns(2)
+            with chart_left:
+                st.subheader("Processing funnel")
+                funnel = pd.DataFrame({
+                    "Stage": ["Documents uploaded", "Facts extracted", "Facts enriched", "Facts mapped", "Values normalised"],
+                    "Count": [len(dashboard_docs), raw_count, enriched_count, mapped_count, normalized_count]
+                })
+                funnel_fig = px.bar(funnel, x="Count", y="Stage", orientation="h", text="Count")
+                funnel_fig.update_layout(height=300, yaxis={"categoryorder": "array", "categoryarray": funnel["Stage"].tolist()[::-1]},
+                                         margin=dict(l=8, r=8, t=12, b=8))
+                st.plotly_chart(funnel_fig, use_container_width=True)
+
+            with chart_right:
+                st.subheader("Enrichment outcomes")
+                outcome = pd.DataFrame({
+                    "Outcome": ["Mapped to canonical metric", "Unmapped", "Not yet enriched"],
+                    "Facts": [mapped_count, max(enriched_count - mapped_count, 0), max(raw_count - enriched_count, 0)]
+                })
+                outcome_fig = px.bar(outcome, x="Outcome", y="Facts", text="Facts")
+                outcome_fig.update_layout(height=300, margin=dict(l=8, r=8, t=12, b=8), xaxis_title=None)
+                st.plotly_chart(outcome_fig, use_container_width=True)
+
+            detail_left, detail_right = st.columns(2)
+            with detail_left:
+                st.subheader("Stage-level indicators")
+                stage_metrics = pd.DataFrame([
+                    {"Stage": "Extraction", "Measure": "Facts extracted", "Result": f"{raw_count:,}", "Interpretation": "Raw facts stored from source documents"},
+                    {"Stage": "Extraction", "Measure": "Mean extraction heuristic score", "Result": avg_score_label, "Interpretation": "Existing rule-based score; not verified accuracy"},
+                    {"Stage": "Enrichment", "Measure": "Canonical mapping rate", "Result": f"{map_rate:.1f}%", "Interpretation": "Mapped facts ÷ all extracted facts"},
+                    {"Stage": "Enrichment", "Measure": "Normalisation coverage", "Result": f"{norm_rate:.1f}%", "Interpretation": "Facts with a normalised value ÷ all extracted facts"},
+                    {"Stage": "Enrichment", "Measure": "Exception rate", "Result": f"{flag_rate:.1f}%" if enriched_count else "—", "Interpretation": "Flagged enriched facts ÷ enriched facts"},
+                ])
+                st.dataframe(stage_metrics, use_container_width=True, hide_index=True)
+
+            with detail_right:
+                st.subheader("What the numbers mean")
+                st.markdown(
+                    f"- **Extraction:** {raw_count:,} financial facts are currently stored for this scope across {len(dashboard_docs)} documents.\n"
+                    f"- **Enrichment:** {mapped_count:,} facts have a canonical metric mapping; {normalized_count:,} have a normalised value.\n"
+                    f"- **Review:** {flagged_count:,} enriched facts currently carry validation flags."
+                )
+                st.info("These are operational coverage indicators, not precision/recall or factual accuracy. To compare algorithm quality across versions, the next step is a retained run history plus a human-verified benchmark set.")
+        else:
+            st.info("No documents match the selected dashboard filters.")
 
 
 elif module == "Enrich & Update":
