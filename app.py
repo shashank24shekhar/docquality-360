@@ -2058,8 +2058,13 @@ elif module == "Enrich & Update":
 
 
 elif module == "Validate":
-    st.header("Validate · read-only")
-    st.caption("Compare extracted facts with their enriched representation, inspect evidence and identify exceptions. Nothing on this page changes stored data.")
+    st.header("Validate")
+    st.warning(
+        "**DEVELOPMENT MOCKUP · WORK IN PROGRESS**\n\n"
+        "This page is an early validation-workflow preview. The metrics and exception views are being refined; "
+        "treat them as development output rather than a finalized data-quality assessment."
+    )
+    st.caption("Compare extracted facts with their enriched representation, inspect evidence and identify exceptions. This page is currently read-only.")
     with db() as conn:
         review = pd.read_sql_query(
             """SELECT d.company, d.filename, d.reporting_period AS document_period,
@@ -2149,8 +2154,12 @@ elif module == "Validate":
 
 elif module == "Intelligent Outcomes":
     st.header("Intelligent Outcomes")
-    st.caption("A preview of how standardized company financial data can be translated into decision-ready intelligence.")
-    st.info("Concept preview · Illustrative data only. These charts and observations are not derived from uploaded company documents.")
+    st.warning(
+        "**DEVELOPMENT MOCKUP · CONCEPT PREVIEW**\n\n"
+        "This experience is under development. It demonstrates the intended analytical experience; "
+        "the figures and observations below are illustrative examples, not findings from uploaded company documents."
+    )
+    st.caption("Explore how standardized company financial data could be translated into decision-ready intelligence.")
 
     # Illustrative preview data is deliberately separated from the live company database.
     outcome_periods = ["FY22", "FY23", "FY24", "FY25", "FY26"]
