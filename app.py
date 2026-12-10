@@ -948,13 +948,38 @@ def fact_value(frame, metric, period):
                           if (scope == name).any()), None)
         if preferred:
             rows = rows[scope == preferred].copy()
-    rows["confidence_rank"] = rows["confidence"].map({"High": 3, "Medium": 2, "Low": 1}).fillna(0)
-    rows["review_rank"] = rows["review_status"].map({"Approved": 3, "Pending review": 2, "Needs review": 0}).fillna(1)
-    usable = rows[rows["review_status"] != "Needs review"]
-    candidate_rows = usable if not usable.empty else rows
+    # Prefer evidence whose column semantics match the selected period.
+    # This prevents a YTD column accidentally tagged as a quarter from
+    # competing equally with the true three-month quarter column.
+    def evidence_rank(row):
+        ev = str(row.get("evidence") or "").lower()
+        period_label = canonical_reporting_period(period)
+        if re.match(r"Q[1-4] FY", period_label):
+            if "three months ended" in ev or "three-month period" in ev:
+                return 5
+            if "year to date" in ev or "six months ended" in ev or "six-month" in ev:
+                return 0
+        elif period_label.startswith("H1 "):
+            if "year to date" in ev or "six months ended" in ev or "six-month" in ev:
+                return 5
+            if "three months ended" in ev:
+                return 1
+        elif period_label.startswith("FY"):
+            if "year ended" in ev or "twelve months" in ev or "audited" in ev:
+                return 5
+        return 2
+
+    rows["evidence_rank"] = rows.apply(evidence_rank, axis=1)
+    best_rank = rows["evidence_rank"].max()
+    if best_rank > 0:
+        ranked = rows[rows["evidence_rank"] == best_rank].copy()
+    else:
+        ranked = rows.copy()
+    # Prefer approved/pending candidates at the same evidence rank, but allow
+    # one unique Needs-review candidate provisionally instead of hiding it.
+    usable = ranked[ranked["review_status"] != "Needs review"]
+    candidate_rows = usable if not usable.empty else ranked
     candidates = pd.to_numeric(candidate_rows["numeric_value"], errors="coerce").dropna().unique()
-    # Never silently choose between different reported values for the same
-    # metric and period, even if one candidate has a higher confidence label.
     if len(candidates) != 1:
         return None
     return float(candidates[0])
@@ -1388,10 +1413,14 @@ else:
                 borrowings = latest.get("Borrowings (derived)")
 
             def display_amount(value, unit="Crores", currency="₹"):
-                if value is None:
+                if value is None or pd.isna(value):
                     return "Not available"
-                suffix = " Cr" if unit == "Crores" else (f" {unit}" if unit else "")
-                return f"{currency}{value:,.2f}{suffix}"
+                unit_text = "" if unit is None or pd.isna(unit) else str(unit).strip()
+                if unit_text.lower() in {"", "nan", "none"}:
+                    unit_text = "Crores"
+                suffix = " Cr" if unit_text.lower() in {"crore", "crores", "cr"} else f" {unit_text}"
+                currency_text = "₹" if currency is None or pd.isna(currency) or str(currency).strip().lower() in {"", "nan", "none", "inr"} else str(currency).strip()
+                return f"{currency_text}{float(value):,.2f}{suffix}"
 
             def metric_card(label, value, delta=None, help_text=None):
                 st.metric(label, value if value is not None else "Not available",
@@ -1400,12 +1429,24 @@ else:
             # Derive units/currency from the latest reviewed source fact for each metric.
             def metric_unit(metric):
                 rows = facts[(facts["metric"] == metric) &
-                             (facts["reporting_period"].apply(canonical_reporting_period) == latest_period)]
+                             (facts["reporting_period"].apply(canonical_reporting_period) == latest_period)].copy()
                 if rows.empty:
                     return "Crores", "₹"
-                unit = rows.iloc[0]["unit"]
-                currency = rows.iloc[0]["currency"]
-                return unit, ("₹" if currency == "INR" else (currency or ""))
+                # Pick a non-null unit/currency from the best evidence row.
+                def unit_rank(row):
+                    ev = str(row.get("evidence") or "").lower()
+                    if re.match(r"Q[1-4] FY", str(latest_period or "")):
+                        return 3 if "three months ended" in ev else (0 if "year to date" in ev else 1)
+                    if str(latest_period or "").startswith("H1 "):
+                        return 3 if "year to date" in ev or "six months ended" in ev else 1
+                    return 3 if "year ended" in ev else 1
+                rows["__rank"] = rows.apply(unit_rank, axis=1)
+                rows = rows.sort_values("__rank", ascending=False)
+                units = rows["unit"].dropna().astype(str).str.strip()
+                currencies = rows["currency"].dropna().astype(str).str.strip()
+                unit = next((u for u in units if u and u.lower() not in {"nan", "none"}), "Crores")
+                currency = next((v for v in currencies if v and v.lower() not in {"nan", "none"}), "INR")
+                return unit, ("₹" if currency == "INR" else currency)
 
             rev_unit, rev_currency = metric_unit("Revenue")
             pat_unit, pat_currency = metric_unit("Profit After Tax")
