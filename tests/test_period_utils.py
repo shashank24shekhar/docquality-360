@@ -26,6 +26,12 @@ class IndianFinancialYearPeriodTests(unittest.TestCase):
         self.assertEqual(period_from_header("Three months ended 30 September 2026"), "Q2 FY27")
         self.assertEqual(period_from_header("Six months ended 30 September 2026"), "H1 FY27")
 
+    def test_dotted_indian_dates(self):
+        self.assertEqual(period_from_header("Quarter ended 30.09.2026"), "Q2 FY27")
+        self.assertEqual(period_from_header("Quarter ended 30.09.2025"), "Q2 FY26")
+        self.assertEqual(period_from_header("Half year ended 30.09.2026"), "H1 FY27")
+        self.assertEqual(period_from_header("Year ended 31.03.2026"), "FY26")
+
     def test_fallback_and_old_comparatives(self):
         self.assertEqual(period_from_header("Comparative quarter", "Q2 FY27"), "Q2 FY27")
         self.assertEqual(period_from_header("Three months ended September 30, 2025", "Q2 FY27"), "Q2 FY26")
