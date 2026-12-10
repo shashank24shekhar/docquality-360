@@ -1180,12 +1180,13 @@ def build_enrichment_summary(company, processed, issues):
         "inr_ready": int(summary["inr_ready"] or 0),
         "flagged": int(summary["flagged"] or 0),
         "fx_pending": int(summary["fx_pending"] or 0),
-        "status": "Enriched" if processed else "No financial facts found"
+        "status": ("No financial facts found" if total == 0 else ("Already enriched" if processed == 0 else "Enriched")),
+        "facts_processed": int(processed or 0)
     }
 
 
 def enrich_company(company):
-    """Build the derived layer; source facts are never modified."""
+    """Build the derived layer once per raw fact; source facts are never modified."""
     now = datetime.now().isoformat(timespec="seconds")
     processed = 0
     issues = 0
@@ -1194,11 +1195,24 @@ def enrich_company(company):
         documents = conn.execute("SELECT id FROM documents WHERE company=?", (company,)).fetchall()
         for document in documents:
             doc_issues = 0
+            all_fact_count = conn.execute(
+                "SELECT COUNT(*) FROM financial_facts WHERE document_id=?", (document["id"],)
+            ).fetchone()[0]
             facts = conn.execute(
-                """SELECT id, metric, numeric_value, unit, currency
-                   FROM financial_facts WHERE document_id=? ORDER BY id""",
+                """SELECT f.id, f.metric, f.numeric_value, f.unit, f.currency
+                   FROM financial_facts f
+                   LEFT JOIN enriched_financial_facts e ON e.raw_fact_id=f.id
+                   WHERE f.document_id=? AND e.raw_fact_id IS NULL
+                   ORDER BY f.id""",
                 (document["id"],)
             ).fetchall()
+            # Previously enriched facts are never recomputed; keep validation flags intact.
+            if not facts:
+                conn.execute(
+                    "UPDATE documents SET enrichment_status=? WHERE id=?",
+                    ("Enriched" if all_fact_count else "Extracted", document["id"])
+                )
+                continue
             for fact in facts:
                 flags = []
                 canonical = alias_lookup.get(normalized(fact["metric"]))
@@ -1245,9 +1259,10 @@ def enrich_company(company):
                 if flags:
                     issues += 1
                     doc_issues += 1
+            # Enrichment completion and validation findings are separate statuses.
             conn.execute(
                 "UPDATE documents SET enrichment_status=? WHERE id=?",
-                ("Enriched" if facts else "Extracted", document["id"])
+                ("Enriched" if all_fact_count else "Extracted", document["id"])
             )
     return processed, issues
 
@@ -2027,14 +2042,16 @@ elif module == "Enrich & Update":
         if last_summary and last_summary.get("company") == company:
             st.divider()
             st.subheader("Enrichment summary")
-            if last_summary["status"] == "Enriched":
-                st.success("Enrichment completed. Company data is updated. Any exceptions are listed separately for review in Validate.")
+            if last_summary["status"] == "Already enriched":
+                st.info("Already enriched. No new facts were processed and existing enrichment results were left unchanged. Check Validate for any existing flags.")
+            elif last_summary["status"] == "Enriched":
+                st.success("Enrichment completed and the company data is updated. Any exceptions remain visible in the read-only Validate module; they do not block the Enriched status.")
             else:
                 st.info("No financial facts were available to enrich for this company.")
 
             m1, m2, m3, m4 = st.columns(4)
             m1.metric("Documents processed", last_summary["documents"])
-            m2.metric("Facts processed", last_summary["facts_total"])
+            m2.metric("New facts enriched", last_summary["facts_processed"])
             m3.metric("Metrics mapped", f'{last_summary["mapped"]}/{last_summary["facts_total"]}')
             m4.metric("Facts flagged", last_summary["flagged"])
 
