@@ -63,12 +63,12 @@ def classify_statement(context: object, metric: Optional[str] = None) -> str:
         return "Cash Flow"
     if m in income_metrics:
         return "Income Statement"
-    text = re.sub(r"\\s+", " ", str(context or "")).lower()
-    if re.search(r"\\b(cash flow|cash flows|net cash generated|cash generated from operations)\\b", text):
+    text = re.sub(r"\s+", " ", str(context or "")).lower()
+    if re.search(r"\b(cash flow|cash flows|net cash generated|cash generated from operations)\b", text):
         return "Cash Flow"
-    if re.search(r"\\b(balance sheet|assets and liabilities|statement of assets)\\b", text):
+    if re.search(r"\b(balance sheet|assets and liabilities|statement of assets)\b", text):
         return "Balance Sheet"
-    if re.search(r"\\b(profit and loss|statement of profit|financial results|income statement)\\b", text):
+    if re.search(r"\b(profit and loss|statement of profit|financial results|income statement)\b", text):
         return "Income Statement"
     return "Other"
 
