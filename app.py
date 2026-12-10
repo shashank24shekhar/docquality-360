@@ -97,6 +97,7 @@ def init_db():
                 extracted_text TEXT,
                 tables_json TEXT,
                 extraction_score INTEGER,
+                enrichment_status TEXT NOT NULL DEFAULT 'Extracted',
                 source_hash TEXT UNIQUE,
                 created_at TEXT
             )
@@ -130,7 +131,7 @@ def init_db():
             "reporting_period": "TEXT", "extraction_method": "TEXT",
             "company_evidence": "TEXT", "period_evidence": "TEXT",
             "metadata_json": "TEXT", "extracted_text": "TEXT", "tables_json": "TEXT",
-            "extraction_score": "INTEGER", "source_hash": "TEXT", "created_at": "TEXT",
+            "extraction_score": "INTEGER", "enrichment_status": "TEXT NOT NULL DEFAULT 'Extracted'", "source_hash": "TEXT", "created_at": "TEXT",
         }
         for column, column_type in migrations.items():
             if column not in document_columns:
@@ -1184,7 +1185,7 @@ def trend_status(current, previous, higher_is_better=True):
 st.title("📊 DocQuality 360")
 st.caption("Document intelligence for reliable company financial information.")
 
-module = st.sidebar.radio("Workspace", ["Upload & Extract", "Company Snapshot", "Document Management"])
+module = st.sidebar.radio("Workspace", ["Upload & Extract", "Company Snapshot", "Financial Data Enrichment", "Document Management"])
 st.sidebar.divider()
 st.sidebar.caption("Upload → Identify → Confirm → Extract → Snapshot")
 
@@ -1358,6 +1359,45 @@ if module == "Upload & Extract":
             st.info("No financial fact candidates stored for this document.")
 
 
+elif module == "Financial Data Enrichment":
+    st.header("Financial Data Enrichment")
+    st.write("Prepare extracted financial facts for consistent, comparable analysis. Raw extracted facts remain unchanged; enrichment will create a separately reviewable layer.")
+
+    docs = load_documents()
+    if docs.empty:
+        st.info("No extracted documents are available yet. Upload and commit a financial document first.")
+    else:
+        if "enrichment_status" not in docs.columns:
+            docs["enrichment_status"] = "Extracted"
+        total = len(docs)
+        enriched = int((docs["enrichment_status"].fillna("Extracted") == "Enriched").sum())
+        extracted = total - enriched
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Documents", total)
+        m2.metric("Extracted", extracted)
+        m3.metric("Enriched", enriched)
+
+        st.subheader("Documents awaiting enrichment")
+        pending = docs[docs["enrichment_status"].fillna("Extracted") != "Enriched"]
+        if pending.empty:
+            st.success("All committed documents are marked as enriched.")
+        else:
+            st.dataframe(pending[["id", "filename", "company", "reporting_period", "doc_type", "extraction_score", "enrichment_status"]], use_container_width=True, hide_index=True)
+
+        st.subheader("Enrichment workflow")
+        st.markdown("\n".join([
+            "1. **Metric mapping** — map reported labels to the canonical metric dictionary.",
+            "2. **Unit normalisation** — standardise monetary scale to millions while preserving the reported value and unit.",
+            "3. **Currency normalisation** — retain source currency and calculate historical INR equivalents.",
+            "4. **Validation** — flag period, scope, duplicate and financial consistency issues.",
+            "5. **Review & approval** — approve uncertain mappings and retain an audit trail.",
+        ]))
+        st.info("Enrichment processing and approval are not enabled yet. Documents remain **Extracted** until the enrichment workflow is implemented and approved.")
+
+    st.divider()
+    st.caption("Design principle: raw financial facts are immutable. Enriched facts will be stored separately with mapping, normalisation and review provenance.")
+
+
 elif module == "Document Management":
     st.header("Document Management")
     st.write("Review stored documents and remove individual uploads or clear the workspace when testing. Deletion removes the document record, its extracted financial facts and the stored PDF.")
@@ -1365,7 +1405,7 @@ elif module == "Document Management":
     if docs.empty:
         st.info("The repository is already empty.")
     else:
-        cols = ["id", "filename", "company", "reporting_period", "doc_type", "extraction_score", "created_at"]
+        cols = ["id", "filename", "company", "reporting_period", "doc_type", "extraction_score", "enrichment_status", "created_at"]
         st.dataframe(docs[cols], use_container_width=True, hide_index=True)
         selected_id = st.selectbox(
             "Select a document to delete",
