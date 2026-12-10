@@ -401,12 +401,30 @@ def company_candidates(filename, metadata, pages):
 
 def period_candidates(filename, metadata, pages):
     """Find period candidates across filename, PDF metadata, headings and all page text."""
+    # A statement heading on the opening pages is more authoritative than a
+    # filename, which may be stale or incorrectly named (e.g. Q2FY26 vs Sep-2026).
     sources = [
-        ("Filename", Path(filename).stem, 50),
-        ("PDF metadata", " ".join(str(metadata.get(k) or "") for k in ["title", "subject", "keywords"]), 35),
-        ("Document text", "\n".join(p["text"] for p in pages), 20),
+        ("Filename", Path(filename).stem, 15),
+        ("PDF metadata", " ".join(str(metadata.get(k) or "") for k in ["title", "subject", "keywords"]), 20),
+        ("Document text", "\n".join(p["text"] for p in pages[:3]), 10),
     ]
     found = []
+    for page in pages[:3]:
+        for line in (page.get("text") or "").splitlines():
+            if re.search(r"\bquarter\b", line, re.I) and re.search(r"\bended\b", line, re.I):
+                # A common Indian results heading says "Quarter and Half year ended";
+                # the document's primary reporting period is the quarter.
+                quarter_line = re.sub(
+                    r"\bquarter\s+and\s+half[- ]year\b", "quarter", line, flags=re.I
+                )
+                detected = indian_period_from_header(quarter_line, None)
+                if detected and re.match(r"Q[1-4]\s+FY", detected):
+                    found.append({
+                        "period": detected,
+                        "source": "Opening statement heading",
+                        "weight": 100,
+                        "evidence": clean_text(line),
+                    })
     patterns = [
         (r"\bFY\s*(20\d{2})\s*[-/]?\s*Q\s*([1-4])\b", "fyq"),
         (r"\bQ\s*([1-4])\s*[-/]?\s*FY\s*(20\d{2})\b", "qfy"),
