@@ -61,6 +61,7 @@ COMPANY_HINTS = {
     "Laurus Labs": ["laurus labs", "laurus laboratories"],
     "Syngene International": ["syngene international", "syngene"],
     "Sai Life Sciences": ["sai life sciences", "sai life"],
+    "Solara Active Pharma Sciences Limited": ["solara active pharma sciences", "solara"],
 }
 
 DOC_TYPES = [
@@ -709,6 +710,9 @@ def extract_financial_facts(page_results, tables, reporting_period):
                          "net profit loss after taxes", "profit for the period",
                          "profit for the year")):
             return "Profit After Tax"
+        # EPS is often printed as a short standalone row label in investor presentations.
+        if n.startswith(("eps ", "eps(", "eps (")) or n == "eps":
+            return "EPS"
         # Specific labels must win before broad aliases.
         rules = [
             ("Revenue", ["revenue from operations", "total revenue", "revenue"]),
@@ -983,6 +987,20 @@ def extract_financial_facts(page_results, tables, reporting_period):
             # the document's confirmed quarter.
             six_column_periods = None
             period_match = re.fullmatch(r"Q([1-4])\s+FY(\d{2})", str(reporting_period or "").strip(), re.I)
+            # Common Indian earnings-presentation layout: Q current, Q previous,
+            # QoQ %, prior-year Q, YoY %, current H1, prior-year H1, YoY %.
+            # Percentage-change columns are not financial-period facts.
+            if period_match and not page_is_cashflow and len(value_words) in (5, 8):
+                quarter_num, fy_num = int(period_match.group(1)), int(period_match.group(2))
+                q_prev = f"Q{quarter_num - 1} FY{fy_num:02d}" if quarter_num > 1 else f"Q{quarter_num} FY{(fy_num - 1) % 100:02d}"
+                q_prior = f"Q{quarter_num} FY{(fy_num - 1) % 100:02d}"
+                h1_current = f"H1 FY{fy_num:02d}"
+                h1_prior = f"H1 FY{(fy_num - 1) % 100:02d}"
+                periods_five = [reporting_period, q_prev, q_prior, h1_current, h1_prior]
+                if len(value_words) == 5:
+                    six_column_periods = periods_five
+                else:
+                    six_column_periods = [reporting_period, q_prev, None, q_prior, None, h1_current, h1_prior, None]
             if len(value_words) == 6 and period_match and not page_is_cashflow:
                 quarter_num, fy_num = int(period_match.group(1)), int(period_match.group(2))
                 prior_fy = f"FY{(fy_num - 1) % 100:02d}"
@@ -999,6 +1017,8 @@ def extract_financial_facts(page_results, tables, reporting_period):
             for value_index, (x_center, token) in enumerate(value_words):
                 if six_column_periods:
                     period = six_column_periods[value_index]
+                    if period is None:
+                        continue
                 elif x_center is not None and period_anchors:
                     nearest = min(period_anchors, key=lambda anchor: abs(anchor[0] - x_center))
                     period = nearest[1]
@@ -1453,9 +1473,12 @@ if module == "Upload & Extract":
         st.caption("Start over with a fresh PDF selection. Previously committed documents are not deleted.")
 
     uploads = st.file_uploader(
-        "Upload financial PDF documents", type=["pdf"], accept_multiple_files=True,
+        "Upload one financial PDF at a time", type=["pdf"], accept_multiple_files=False,
         key=f"financial_pdf_upload_{st.session_state['upload_widget_version']}"
     )
+    uploads = [uploads] if uploads else []
+    if st.session_state.pop("upload_commit_notice", None):
+        st.success("Document committed. You can now select the next PDF.")
 
     # A Streamlit file_uploader change does not automatically invalidate arbitrary
     # session_state. Without this guard, the previous scan preview can remain visible
@@ -1580,6 +1603,12 @@ if module == "Upload & Extract":
                     else:
                         st.success(f"Document committed as record #{doc_id}. Stage 1 complete.")
                     item["committed"] = True
+                    # A single-file uploader is reset after each commit so the
+                    # next document can be selected immediately without stale state.
+                    st.session_state["upload_commit_notice"] = True
+                    st.session_state["upload_widget_version"] += 1
+                    st.session_state.pop("scan_results", None)
+                    st.session_state.pop("upload_signature", None)
                     st.rerun()
 
                 if item.get("committed"):
