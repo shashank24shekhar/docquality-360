@@ -1185,7 +1185,24 @@ st.sidebar.caption("Upload → Identify → Confirm → Extract → Snapshot")
 if module == "Upload & Extract":
     st.header("Upload & Extract")
     st.write("Upload a PDF. The system examines its filename, embedded metadata, every page of text, scanned page images and table layout before proposing the company and reporting period.")
-    uploads = st.file_uploader("Upload financial PDF documents", type=["pdf"], accept_multiple_files=True)
+
+    # Start a clean upload session without touching documents already committed
+    # to the repository. Rotating the widget key clears Streamlit's uploader.
+    st.session_state.setdefault("upload_widget_version", 0)
+    reset_col, hint_col = st.columns([1, 4])
+    with reset_col:
+        if st.button("＋ New upload", key="start_new_upload", use_container_width=True):
+            st.session_state["upload_widget_version"] += 1
+            st.session_state.pop("scan_results", None)
+            st.session_state.pop("upload_signature", None)
+            st.rerun()
+    with hint_col:
+        st.caption("Start over with a fresh PDF selection. Previously committed documents are not deleted.")
+
+    uploads = st.file_uploader(
+        "Upload financial PDF documents", type=["pdf"], accept_multiple_files=True,
+        key=f"financial_pdf_upload_{st.session_state['upload_widget_version']}"
+    )
 
     # A Streamlit file_uploader change does not automatically invalidate arbitrary
     # session_state. Without this guard, the previous scan preview can remain visible
