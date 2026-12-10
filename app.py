@@ -12,6 +12,8 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+from period_utils import period_from_header as indian_period_from_header
+
 try:
     import pdfplumber
 except Exception:
@@ -214,7 +216,7 @@ def safe_filename(name):
 
 
 def canonical_reporting_period(value):
-    """Normalize equivalent fiscal period labels to one stable representation."""
+    """Normalize Indian financial period labels to stable canonical labels."""
     label = re.sub(r"\s+", " ", str(value or "").strip().upper())
     label = re.sub(r"[-_]+", " ", label)
     label = re.sub(r"\s+", " ", label)
@@ -226,10 +228,15 @@ def canonical_reporting_period(value):
     if match:
         year, quarter = match.groups()
         return f"Q{quarter} FY{str(int(year) % 100).zfill(2)}"
-    match = re.search(r"\bH1\s*FY\s*(\d{2,4})\b|\bFY\s*(\d{2,4})\s*H1\b", label)
+    for half in ("H1", "H2"):
+        match = re.search(rf"\b{half}\s*FY\s*(\d{2,4})\b|\bFY\s*(\d{2,4})\s*{half}\b", label)
+        if match:
+            year = next(x for x in match.groups() if x)
+            return f"{half} FY{str(int(year) % 100).zfill(2)}"
+    match = re.search(r"\b9M\s*FY\s*(\d{2,4})\b|\bFY\s*(\d{2,4})\s*9M\b", label)
     if match:
         year = next(x for x in match.groups() if x)
-        return f"H1 FY{str(int(year) % 100).zfill(2)}"
+        return f"9M FY{str(int(year) % 100).zfill(2)}"
     match = re.search(r"\bFY\s*(\d{2,4})\b", label)
     if match:
         return f"FY{str(int(match.group(1)) % 100).zfill(2)}"
@@ -489,43 +496,8 @@ def extract_financial_facts(page_results, tables, reporting_period):
     seen = set()
 
     def period_from_header(header, fallback):
-        """Interpret multi-row financial table headers, including comparative dates."""
-        h = clean_text(header).lower()
-        months = {
-            "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
-            "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
-        }
-        month_pattern = r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
-        day_month = re.search(r"\b(\d{1,2})[\s/-]+" + month_pattern + r"[,\s/-]+(20\d{2})\b", h, re.I)
-        month_day = re.search(r"\b" + month_pattern + r"\s+(\d{1,2}),?\s+(20\d{2})\b", h, re.I)
-        numeric_date = re.search(r"\b(\d{1,2})[-/](\d{1,2})[-/](20\d{2})\b", h)
-        if day_month:
-            day, month_token, year = day_month.groups()
-            month_number, year = months[month_token[:3].lower()], int(year)
-        elif month_day:
-            month_token, day, year = month_day.groups()
-            month_number, year = months[month_token[:3].lower()], int(year)
-        elif numeric_date:
-            day, month_number, year = numeric_date.groups()
-            month_number, year = int(month_number), int(year)
-        else:
-            year_match = re.search(r"\b20\d{2}\b", h)
-            if not year_match:
-                return fallback
-            year = int(year_match.group(0))
-            if any(x in h for x in ("year ended", "twelve months", "annual")):
-                return f"FY{str(year)[-2:]}"
-            return fallback
-        if not 1 <= month_number <= 12:
-            return fallback
-        fy_end = year + 1 if month_number >= 4 else year
-        fy = f"FY{str(fy_end)[-2:]}"
-        if any(x in h for x in ("year ended", "twelve months", "annual")):
-            return fy
-        if any(x in h for x in ("six months", "half year", "year to date", "six-month")):
-            return f"H1 {fy}"
-        quarter = ((month_number - 4) % 12) // 3 + 1
-        return f"Q{quarter} {fy}"
+        # Use date + duration semantics; filename/document period is only fallback.
+        return indian_period_from_header(header, fallback)
 
     def classify_statement_context(context):
         text = normalized(context)
@@ -745,9 +717,12 @@ def extract_financial_facts(page_results, tables, reporting_period):
                 cursor = end
             joined = " ".join(pieces)
             date_pattern = re.compile(
-                r"\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+                r"\b(?:(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
                 r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|"
-                r"Dec(?:ember)?)\s+\d{1,2},?\s+20\d{2}\b", re.I
+                r"Dec(?:ember)?)\s+\d{1,2},?\s+20\d{2}|"
+                r"\d{1,2}\s+(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+                r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|"
+                r"Dec(?:ember)?)[,\s]+20\d{2})\b", re.I
             )
             for date_match in date_pattern.finditer(joined):
                 matched_words = [w for start, end, w in spans
@@ -755,11 +730,17 @@ def extract_financial_facts(page_results, tables, reporting_period):
                 if not matched_words:
                     continue
                 date_text = date_match.group(0)
-                detected_period = period_from_header(date_text, None)
-                if re.search(r"\bMar(?:ch)?\s+31,?\s+20\d{2}\b", date_text, re.I):
-                    year_match = re.search(r"20\d{2}", date_text)
-                    if year_match:
-                        detected_period = f"FY{year_match.group(0)[-2:]}"
+                date_y = sum(w["y0"] + w["y1"] for w in matched_words) / (2 * len(matched_words))
+                nearby_header_lines = []
+                for candidate in layout_lines:
+                    candidate_words = candidate.get("words", [])
+                    if not candidate_words:
+                        continue
+                    candidate_y = sum(w["y0"] + w["y1"] for w in candidate_words) / (2 * len(candidate_words))
+                    if abs(candidate_y - date_y) <= 30:
+                        nearby_header_lines.append(candidate.get("text", ""))
+                header_context = " ".join(nearby_header_lines + [date_text])
+                detected_period = period_from_header(header_context, None)
                 if detected_period:
                     center = (min(w["x0"] for w in matched_words) + max(w["x1"] for w in matched_words)) / 2
                     period_anchors.append((center, detected_period))
@@ -916,7 +897,7 @@ def company_health_status(metric, value):
 
 
 def period_sort_key(value):
-    """Sort normalized fiscal periods chronologically."""
+    """Sort normalized Indian fiscal periods chronologically."""
     label = canonical_reporting_period(value)
     match = re.search(r"Q([1-4])\s+FY(\d{2})", label)
     if match:
@@ -925,6 +906,12 @@ def period_sort_key(value):
     match = re.search(r"H1\s+FY(\d{2})", label)
     if match:
         return 2000 + int(match.group(1)), 5
+    match = re.search(r"9M\s+FY(\d{2})", label)
+    if match:
+        return 2000 + int(match.group(1)), 7
+    match = re.search(r"H2\s+FY(\d{2})", label)
+    if match:
+        return 2000 + int(match.group(1)), 8
     match = re.search(r"FY(\d{2})", label)
     if match:
         return 2000 + int(match.group(1)), 9
