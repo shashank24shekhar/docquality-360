@@ -1679,9 +1679,13 @@ elif module == "Validate":
     if review.empty:
         st.info("No extracted facts are available to validate yet.")
     else:
-        review["validation_flags"] = review["validation_flags"].apply(
-            lambda value: ", ".join(json.loads(value or "[]")) if value else ("Not enriched" if pd.isna(value) else "No flags")
-        )
+        def display_validation_flags(value):
+            if pd.isna(value) or not value:
+                return "Not enriched"
+            flags = json.loads(value)
+            return ", ".join(flags) if flags else "No flags"
+
+        review["validation_flags"] = review["validation_flags"].apply(display_validation_flags)
         company_filter = st.selectbox("Company", ["All companies"] + sorted(review["company"].dropna().unique().tolist()))
         visible = review if company_filter == "All companies" else review[review["company"] == company_filter]
         st.metric("Facts requiring validation", int(visible["validation_flags"].str.contains("Needs validation|Not enriched|Unmapped|FX rate|scale not explicit|currency not identified", case=False, regex=True).sum()))
