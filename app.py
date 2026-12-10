@@ -731,15 +731,23 @@ def extract_financial_facts(page_results, tables, reporting_period):
                     continue
                 date_text = date_match.group(0)
                 date_y = sum(w["y0"] + w["y1"] for w in matched_words) / (2 * len(matched_words))
-                nearby_header_lines = []
+                date_x = (min(w["x0"] for w in matched_words) + max(w["x1"] for w in matched_words)) / 2
+                duration_candidates = []
+                duration_re = re.compile(
+                    r"\b(three months|3 months|six months|6 months|nine months|9 months|"
+                    r"year ended|twelve months|12 months|half year|half-year|annual|quarter ended)\b",
+                    re.I
+                )
                 for candidate in layout_lines:
                     candidate_words = candidate.get("words", [])
-                    if not candidate_words:
+                    if not candidate_words or not duration_re.search(candidate.get("text", "")):
                         continue
                     candidate_y = sum(w["y0"] + w["y1"] for w in candidate_words) / (2 * len(candidate_words))
                     if abs(candidate_y - date_y) <= 30:
-                        nearby_header_lines.append(candidate.get("text", ""))
-                header_context = " ".join(nearby_header_lines + [date_text])
+                        candidate_x = (min(w["x0"] for w in candidate_words) + max(w["x1"] for w in candidate_words)) / 2
+                        duration_candidates.append((abs(candidate_x - date_x), candidate.get("text", "")))
+                nearest_duration = min(duration_candidates, key=lambda item: item[0])[1] if duration_candidates else ""
+                header_context = " ".join([nearest_duration, date_text])
                 detected_period = period_from_header(header_context, None)
                 if detected_period:
                     center = (min(w["x0"] for w in matched_words) + max(w["x1"] for w in matched_words)) / 2
