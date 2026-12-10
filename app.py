@@ -781,6 +781,97 @@ def company_health_status(metric, value):
     return "Trend required"
 
 
+def period_sort_key(value):
+    """Sort normalized fiscal periods chronologically."""
+    label = canonical_reporting_period(value)
+    match = re.search(r"Q([1-4])\s+FY(\d{2})", label)
+    if match:
+        q, year = match.groups()
+        return 2000 + int(year), int(q) * 2
+    match = re.search(r"H1\s+FY(\d{2})", label)
+    if match:
+        return 2000 + int(match.group(1)), 5
+    match = re.search(r"FY(\d{2})", label)
+    if match:
+        return 2000 + int(match.group(1)), 9
+    return 0, 0
+
+
+def fact_value(frame, metric, period):
+    """Return one reviewed numeric fact for an exact metric/period pair."""
+    rows = frame[(frame["metric"] == metric) &
+                 (frame["reporting_period"] == period)].copy()
+    if rows.empty:
+        return None
+    rows["confidence_rank"] = rows["confidence"].map({"High": 3, "Medium": 2, "Low": 1}).fillna(0)
+    rows["review_rank"] = rows["review_status"].map({"Approved": 3, "Pending review": 2, "Needs review": 0}).fillna(1)
+    rows = rows.sort_values(["review_rank", "confidence_rank", "created_at"], ascending=[False, False, False])
+    usable = rows[rows["review_status"] != "Needs review"]
+    if usable.empty:
+        return None
+    value = pd.to_numeric(usable.iloc[0]["numeric_value"], errors="coerce")
+    return None if pd.isna(value) else float(value)
+
+
+def company_financial_model(facts):
+    """Build a period-aligned view and derived ratios without inventing missing inputs."""
+    frame = facts.copy()
+    frame["reporting_period"] = frame["reporting_period"].apply(canonical_reporting_period)
+    frame["numeric_value"] = pd.to_numeric(frame["numeric_value"], errors="coerce")
+    frame["period_key"] = frame["reporting_period"].apply(period_sort_key)
+    periods = sorted(frame["reporting_period"].dropna().unique(),
+                     key=period_sort_key, reverse=True)
+    model = {}
+    for period in periods:
+        row = {}
+        for metric in frame["metric"].dropna().unique():
+            row[metric] = fact_value(frame, metric, period)
+        revenue = row.get("Revenue")
+        pat = row.get("Profit After Tax")
+        ebitda = row.get("EBITDA")
+        if revenue not in (None, 0):
+            row["PAT Margin (derived)"] = (pat / revenue * 100) if pat is not None else None
+            row["EBITDA Margin (derived)"] = (ebitda / revenue * 100) if ebitda is not None else None
+        else:
+            row["PAT Margin (derived)"] = None
+            row["EBITDA Margin (derived)"] = None
+        borrowings = row.get("Borrowings")
+        cash = row.get("Cash & Cash Equivalents")
+        row["Net Debt (derived)"] = (borrowings - cash) if borrowings is not None and cash is not None else None
+        model[period] = row
+    return model, periods
+
+
+def comparable_period(period, periods):
+    """Find the same fiscal quarter/year-ago period when it exists."""
+    match = re.search(r"Q([1-4])\s+FY(\d{2})", period)
+    if match:
+        quarter, year = match.groups()
+        target = f"Q{quarter} FY{(int(year) - 1) % 100:02d}"
+        return target if target in periods else None
+    match = re.search(r"FY(\d{2})", period)
+    if match and period.startswith("FY"):
+        target = f"FY{(int(match.group(1)) - 1) % 100:02d}"
+        return target if target in periods else None
+    return None
+
+
+def trend_status(current, previous, higher_is_better=True):
+    if current is None or previous is None:
+        return "Not available"
+    if higher_is_better:
+        if current > previous:
+            return "Improving"
+        if current < previous:
+            return "Deteriorating"
+        return "Stable"
+    if current < previous:
+        return "Improving"
+    if current > previous:
+        return "Deteriorating"
+    return "Stable"
+
+
 # ============================================================
 # UI
 # ============================================================
@@ -1004,10 +1095,12 @@ elif module == "Document Management":
             st.rerun()
 
 else:
-    st.header("Company Snapshot")
-    st.write("A company-level view built from uploaded documents and their extracted financial facts. This is separate from document-quality scoring.")
+    st.header("Company Financial Snapshot")
+    st.caption("A concise view of financial performance, trends and data coverage derived from committed company documents.")
     with db() as conn:
-        company_rows = conn.execute("SELECT DISTINCT company FROM documents WHERE company IS NOT NULL AND TRIM(company)<>'' ORDER BY company").fetchall()
+        company_rows = conn.execute(
+            "SELECT DISTINCT company FROM documents WHERE company IS NOT NULL AND TRIM(company)<>'' ORDER BY company"
+        ).fetchall()
     companies = [r["company"] for r in company_rows]
     if not companies:
         st.info("Upload and commit a company document first. The company will appear here automatically.")
@@ -1018,65 +1111,173 @@ else:
                 "SELECT id, filename, reporting_period, doc_type, extraction_score, created_at FROM documents WHERE company=? ORDER BY created_at DESC",
                 conn, params=(company,))
             facts = pd.read_sql_query(
-                "SELECT f.*, d.filename FROM financial_facts f JOIN documents d ON d.id=f.document_id WHERE f.company=? ORDER BY f.id DESC",
+                """SELECT f.*, d.filename, d.created_at AS document_created_at
+                   FROM financial_facts f JOIN documents d ON d.id=f.document_id
+                   WHERE f.company=? ORDER BY d.created_at DESC, f.id DESC""",
                 conn, params=(company,))
-        a, b, c = st.columns(3)
-        a.metric("Documents", len(docs))
-        b.metric("Average extraction score", f"{docs['extraction_score'].mean():.0f}/100" if not docs.empty else "—")
-        c.metric("Financial candidates", len(facts))
-        st.subheader("Document coverage")
-        if not docs.empty:
-            st.dataframe(docs, use_container_width=True, hide_index=True)
-        st.subheader("Financial highlights")
         if facts.empty:
             st.info("No financial facts have been extracted for this company yet.")
         else:
-            # Keep all source rows accessible; latest candidate per metric/period is used for the snapshot.
-            facts["sort_date"] = pd.to_datetime(facts["created_at"], errors="coerce")
-            latest = facts.sort_values("sort_date").drop_duplicates(
-                subset=["metric", "reporting_period"], keep="last"
-            ).copy()
-            latest["Health indicator"] = latest.apply(
-                lambda r: company_health_status(r["metric"], r["numeric_value"]), axis=1
-            )
-            margin_signals = latest[latest["metric"].isin(["EBITDA Margin", "PAT Margin"])]["Health indicator"].tolist()
-            usable_signals = [x for x in margin_signals if x in ("Green", "Amber", "Red")]
-            if not usable_signals:
-                overall_health = "Not enough data"
-            elif "Red" in usable_signals:
-                overall_health = "Red"
-            elif "Amber" in usable_signals:
-                overall_health = "Amber"
+            facts["created_at"] = facts["document_created_at"].fillna(facts["created_at"])
+            model, periods = company_financial_model(facts)
+            latest_period = periods[0] if periods else None
+            latest = model.get(latest_period, {}) if latest_period else {}
+            prior_period = comparable_period(latest_period, periods) if latest_period else None
+            prior = model.get(prior_period, {}) if prior_period else {}
+
+            # Data quality is visible before interpreting the numbers.
+            unresolved = int((facts["review_status"] == "Needs review").sum())
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Documents", len(docs))
+            c2.metric("Reporting periods", len(periods))
+            c3.metric("Financial facts", len(facts))
+            c4.metric("Needs review", unresolved)
+            if unresolved:
+                st.warning(f"{unresolved} extracted values need review. They are excluded from headline calculations until resolved.")
+            if latest_period:
+                st.caption(f"Latest available period: {latest_period} · YoY comparison: {prior_period or 'not available'}")
+
+            st.subheader("Financial scorecard")
+            revenue = latest.get("Revenue")
+            prior_revenue = prior.get("Revenue") if prior_period else None
+            revenue_delta = None
+            if revenue is not None and prior_revenue not in (None, 0):
+                revenue_delta = (revenue / prior_revenue - 1) * 100
+            pat = latest.get("Profit After Tax")
+            ebitda_margin = latest.get("EBITDA Margin (derived)")
+            if ebitda_margin is None:
+                ebitda_margin = latest.get("EBITDA Margin")
+            pat_margin = latest.get("PAT Margin (derived)")
+            if pat_margin is None:
+                pat_margin = latest.get("PAT Margin")
+            net_debt = latest.get("Net Debt (derived)")
+            if net_debt is None:
+                net_debt = latest.get("Net Debt")
+
+            def display_amount(value, unit="Crores", currency="₹"):
+                if value is None:
+                    return "Not available"
+                suffix = " Cr" if unit == "Crores" else (f" {unit}" if unit else "")
+                return f"{currency}{value:,.2f}{suffix}"
+
+            def metric_card(label, value, delta=None, help_text=None):
+                st.metric(label, value if value is not None else "Not available",
+                          delta=delta, help=help_text)
+
+            # Derive units/currency from the latest reviewed source fact for each metric.
+            def metric_unit(metric):
+                rows = facts[(facts["metric"] == metric) &
+                             (facts["reporting_period"].apply(canonical_reporting_period) == latest_period) &
+                             (facts["review_status"] != "Needs review")]
+                if rows.empty:
+                    return "Crores", "₹"
+                unit = rows.iloc[0]["unit"]
+                currency = rows.iloc[0]["currency"]
+                return unit, ("₹" if currency == "INR" else (currency or ""))
+
+            rev_unit, rev_currency = metric_unit("Revenue")
+            pat_unit, pat_currency = metric_unit("Profit After Tax")
+            col1, col2 = st.columns(2)
+            with col1:
+                metric_card("Revenue", display_amount(revenue, rev_unit, rev_currency),
+                            f"{revenue_delta:+.1f}% YoY" if revenue_delta is not None else None,
+                            "Year-over-year comparison uses the same fiscal quarter or full financial year.")
+                metric_card("Profit After Tax", display_amount(pat, pat_unit, pat_currency))
+            with col2:
+                metric_card("EBITDA Margin", f"{ebitda_margin:.1f}%" if ebitda_margin is not None else None,
+                            help_text="Calculated only when EBITDA and revenue exist for the same reporting period.")
+                metric_card("PAT Margin", f"{pat_margin:.1f}%" if pat_margin is not None else None,
+                            help_text="Calculated from PAT divided by revenue for the same reporting period.")
+            st.caption("Headline values use reviewed facts only. Ratios are calculated only from period-aligned inputs; unavailable inputs are not estimated.")
+
+            st.divider()
+            st.subheader("Financial health indicators")
+            indicators = []
+            rev_status = trend_status(revenue, prior_revenue) if prior_period else "Not available"
+            indicators.append({"Dimension": "Growth", "Indicator": "Revenue growth", "Latest reading":
+                               f"{revenue_delta:+.1f}% YoY" if revenue_delta is not None else "Not available",
+                               "Assessment": rev_status,
+                               "Basis": f"{latest_period} compared with {prior_period}" if prior_period else "Comparable prior-year period not available"})
+            current_pat_margin = pat_margin
+            prior_pat_margin = prior.get("PAT Margin (derived)")
+            if prior_pat_margin is None and prior.get("Revenue") not in (None, 0) and prior.get("Profit After Tax") is not None:
+                prior_pat_margin = prior["Profit After Tax"] / prior["Revenue"] * 100
+            profit_status = trend_status(current_pat_margin, prior_pat_margin) if prior_pat_margin is not None else (
+                "Positive" if current_pat_margin is not None and current_pat_margin > 0 else
+                ("Negative" if current_pat_margin is not None else "Not available"))
+            indicators.append({"Dimension": "Profitability", "Indicator": "PAT margin",
+                               "Latest reading": f"{current_pat_margin:.1f}%" if current_pat_margin is not None else "Not available",
+                               "Assessment": profit_status,
+                               "Basis": "PAT ÷ revenue; compared with same period last year where available"})
+            current_assets = latest.get("Current Assets")
+            current_liabilities = latest.get("Current Liabilities")
+            current_ratio = current_assets / current_liabilities if current_assets is not None and current_liabilities not in (None, 0) else None
+            indicators.append({"Dimension": "Liquidity", "Indicator": "Current ratio",
+                               "Latest reading": f"{current_ratio:.2f}x" if current_ratio is not None else "Not available",
+                               "Assessment": "Calculated" if current_ratio is not None else "Not available",
+                               "Basis": "Current assets ÷ current liabilities; requires both balance-sheet values"})
+            total_equity = latest.get("Total Equity")
+            debt_equity = latest.get("Borrowings") / total_equity if latest.get("Borrowings") is not None and total_equity not in (None, 0) else None
+            leverage_reading = f"Net debt {display_amount(net_debt)}" if net_debt is not None else (
+                f"Debt / equity {debt_equity:.2f}x" if debt_equity is not None else "Not available")
+            indicators.append({"Dimension": "Leverage", "Indicator": "Net debt / debt-to-equity",
+                               "Latest reading": leverage_reading,
+                               "Assessment": "Calculated" if net_debt is not None or debt_equity is not None else "Not available",
+                               "Basis": "Borrowings less cash, or borrowings ÷ total equity"})
+            operating_cash = latest.get("Operating Cash Flow")
+            indicators.append({"Dimension": "Cash flow", "Indicator": "Operating cash flow",
+                               "Latest reading": display_amount(operating_cash),
+                               "Assessment": ("Positive" if operating_cash is not None and operating_cash > 0 else
+                                              ("Negative" if operating_cash is not None else "Not available")),
+                               "Basis": "Reported operating cash flow; negative values need context and period comparison"})
+            rd = latest.get("R&D Expenditure")
+            rd_ratio = rd / revenue * 100 if rd is not None and revenue not in (None, 0) else None
+            indicators.append({"Dimension": "Innovation", "Indicator": "R&D investment",
+                               "Latest reading": f"{display_amount(rd)} ({rd_ratio:.1f}% of revenue)" if rd is not None and rd_ratio is not None else display_amount(rd),
+                               "Assessment": "Reported" if rd is not None else "Not disclosed",
+                               "Basis": "R&D expenditure and share of revenue; higher is not automatically better"})
+            st.dataframe(pd.DataFrame(indicators), use_container_width=True, hide_index=True)
+
+            st.divider()
+            st.subheader("Historical financial performance")
+            trend_options = [m for m in ["Revenue", "EBITDA", "Profit Before Tax", "Profit After Tax", "Finance Costs", "Operating Cash Flow"]
+                             if m in facts["metric"].unique()]
+            if trend_options:
+                selected_metric = st.selectbox("Financial metric", trend_options)
+                chart_rows = []
+                for period in sorted(periods, key=period_sort_key):
+                    value = model.get(period, {}).get(selected_metric)
+                    if value is not None:
+                        chart_rows.append({"Period": period, "Value": value})
+                if chart_rows:
+                    chart_df = pd.DataFrame(chart_rows)
+                    fig = px.line(chart_df, x="Period", y="Value", markers=True,
+                                  title=f"{selected_metric} over reported periods")
+                    st.plotly_chart(fig, use_container_width=True)
+                else:
+                    st.info("No reviewed values are available for this metric.")
             else:
-                overall_health = "Green"
-            st.metric("Indicative company health", overall_health)
-            st.caption("Overall signal uses available EBITDA and PAT margin indicators only; it is provisional until thresholds are approved by sector.")
-            show = latest[["metric", "reported_value", "unit", "currency", "reporting_period",
-                           "Health indicator", "confidence", "review_status", "filename"]].rename(columns={
-                "metric": "Metric", "reported_value": "Reported value", "unit": "Unit",
-                "currency": "Currency", "reporting_period": "Period", "confidence": "Extraction confidence",
-                "review_status": "Review status", "filename": "Source document"
-            })
-            st.dataframe(show, use_container_width=True, hide_index=True)
-            trend_metric = st.selectbox("Trend metric", sorted(latest["metric"].unique()))
-            trend = latest[latest["metric"] == trend_metric].copy()
-            trend["Value"] = pd.to_numeric(trend["numeric_value"], errors="coerce")
-            trend = trend.dropna(subset=["Value"])
-            if len(trend) >= 2:
-                fig = px.line(trend.sort_values("sort_date"), x="reporting_period", y="Value",
-                              markers=True, title=f"{trend_metric} across reported periods")
-                st.plotly_chart(fig, use_container_width=True)
-            else:
-                st.caption("Upload more reporting periods to see a trend.")
-            st.caption("Green / Amber / Red bands are currently illustrative for selected margin metrics only. Other metrics show Trend required; missing data is Not available, never automatically Red.")
-            with st.expander("Source evidence and provenance"):
-                chosen = st.selectbox("Inspect a financial fact", latest.index,
-                                      format_func=lambda idx: f"{latest.loc[idx, 'metric']} · {latest.loc[idx, 'reporting_period']} · {latest.loc[idx, 'filename']}")
-                fact = latest.loc[chosen]
+                st.info("No trend-ready financial metrics are available yet.")
+
+            with st.expander("Detailed financial data and source evidence"):
+                detail = facts.copy()
+                detail["Period order"] = detail["reporting_period"].apply(period_sort_key)
+                detail = detail.sort_values(["Period order", "metric"], ascending=[False, True])
+                show = detail[["metric", "reported_value", "unit", "currency", "reporting_period",
+                               "confidence", "review_status", "filename"]].rename(columns={
+                    "metric": "Metric", "reported_value": "Reported value", "unit": "Unit",
+                    "currency": "Currency", "reporting_period": "Period", "confidence": "Confidence",
+                    "review_status": "Review status", "filename": "Source document"
+                })
+                st.dataframe(show, use_container_width=True, hide_index=True)
+                chosen = st.selectbox("Inspect source evidence", facts.index,
+                                      format_func=lambda idx: f"{facts.loc[idx, 'metric']} · {facts.loc[idx, 'reporting_period']} · {facts.loc[idx, 'filename']}")
+                fact = facts.loc[chosen]
                 st.write(f"**Evidence:** {fact['evidence']}")
                 st.write(f"**Source page:** {fact['page_number']}")
                 st.write(f"**Review status:** {fact['review_status']}")
-                st.write(f"**Confidence:** {fact['confidence']}")
+                st.write(f"**Extraction confidence:** {fact['confidence']}")
+
 
 st.sidebar.divider()
 st.sidebar.caption("DocQuality 360 · Upload & Extract + Company Snapshot")
