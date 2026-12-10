@@ -2,7 +2,8 @@ import unittest
 
 from financial_document_engine import (
     classify_scope, classify_statement, detect_business_segment,
-    detect_currency_unit, fact_identity, period_basis,
+    detect_currency_unit, detect_business_segments, fact_identity, period_basis,
+    scale_to_millions,
 )
 
 
@@ -30,6 +31,18 @@ class FinancialDocumentEngineTests(unittest.TestCase):
         self.assertEqual(detect_business_segment("Ibuprofen Business Revenue"), "Ibuprofen")
         self.assertEqual(detect_business_segment("Overall Business Revenue"), "Overall")
         self.assertEqual(detect_business_segment("Quarterly results"), "Unknown")
+        self.assertEqual(detect_business_segments("Base Business | Ibuprofen Business | Overall Business"),
+                         ["Base Business", "Ibuprofen", "Overall"])
+        self.assertEqual(detect_business_segment("Base Business | Ibuprofen Business"), "Unknown")
+
+    def test_monetary_scales_convert_to_millions_correctly(self):
+        self.assertEqual(scale_to_millions(1, "Crores"), 10)
+        self.assertEqual(scale_to_millions(1, "Lakhs"), 0.1)
+        self.assertEqual(scale_to_millions(1, "Millions"), 1)
+        self.assertEqual(scale_to_millions(1, "Billions"), 1000)
+        self.assertEqual(scale_to_millions(1, "Thousands"), 0.001)
+        self.assertEqual(scale_to_millions(1, "Thousands of Crores"), 10000)
+        self.assertIsNone(scale_to_millions(1, None))
 
     def test_period_basis_is_part_of_fact_identity(self):
         self.assertEqual(period_basis("Q2 FY27"), "Quarter")
