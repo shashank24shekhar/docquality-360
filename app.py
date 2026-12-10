@@ -1145,6 +1145,20 @@ if module == "Upload & Extract":
     st.write("Upload a PDF. The system examines its filename, embedded metadata, every page of text, scanned page images and table layout before proposing the company and reporting period.")
     uploads = st.file_uploader("Upload financial PDF documents", type=["pdf"], accept_multiple_files=True)
 
+    # A Streamlit file_uploader change does not automatically invalidate arbitrary
+    # session_state. Without this guard, the previous scan preview can remain visible
+    # beside a newly selected PDF until the user scans again.
+    upload_signature = hashlib.sha256(
+        json.dumps(
+            [(upload.name, hashlib.sha256(upload.getvalue()).hexdigest()) for upload in (uploads or [])],
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+    previous_signature = st.session_state.get("upload_signature")
+    if previous_signature != upload_signature:
+        st.session_state.pop("scan_results", None)
+        st.session_state["upload_signature"] = upload_signature
+
     if uploads:
         if st.button("Scan documents", type="primary", use_container_width=True):
             st.session_state["scan_results"] = []
