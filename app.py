@@ -572,6 +572,8 @@ def extract_financial_facts(page_results, tables, reporting_period):
             ("Total Equity", ["total equity"]),
             ("Total Liabilities", ["total liabilities"]),
             ("Current Liabilities", ["current liabilities"]),
+            ("Current Borrowings", ["current borrowings"]),
+            ("Non-current Borrowings", ["non current borrowings", "noncurrent borrowings"]),
             ("Borrowings", ["borrowings", "total debt"]),
             ("Cash & Cash Equivalents", ["cash cash equivalents", "cash equivalents"]),
             ("Capital Expenditure", ["payments for purchase of property plant and equipment"]),
@@ -668,7 +670,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
             "million": "Millions", "millions": "Millions", "billion": "Billions", "billions": "Billions",
         }.get(unit_token.lower()) if unit_token else None
         page_currency = "INR" if page_unit or re.search(r"\b(inr|rupees|rs\.?)\b|₹", page_context, re.I) else None
-        existing_metric_pages = {(f["metric"], f["page"]) for f in facts}
+        existing_metric_periods = {(f["metric"], f["period"]) for f in facts if f["page"] == page_no}
 
         # Build period anchors from date-bearing visual header rows. The x-position
         # lets us associate comparative values with the correct date column.
@@ -691,7 +693,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
                 cursor = end
             joined = " ".join(pieces)
             date_pattern = re.compile(
-                r"\\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+                r"\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
                 r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|"
                 r"Dec(?:ember)?)\\s+\\d{1,2},?\\s+20\\d{2}\\b", re.I
             )
@@ -710,29 +712,54 @@ def extract_financial_facts(page_results, tables, reporting_period):
                     center = (min(w["x0"] for w in matched_words) + max(w["x1"] for w in matched_words)) / 2
                     period_anchors.append((center, detected_period))
 
+        # Cash-flow statements on this page report year-to-date amounts, not
+        # standalone quarter values. Keep that period semantics explicit.
+        page_is_cashflow = "cash flow from operating activities" in page_context.lower()
+        cashflow_period = None
+        if page_is_cashflow:
+            cashflow_period = period_from_header(page_context, reporting_period)
+            if re.search(r"september\\s+30,?\\s+2026", page_context, re.I):
+                cashflow_period = "H1 FY27"
+
         for visual_line in layout_lines:
             line_text = clean_text(visual_line.get("text", ""))
             metric = metric_for(line_text)
-            if not metric or (metric, page_no) in existing_metric_pages:
+            if not metric:
                 continue
-            words = visual_line.get("words", [])
-            value_words = []
+            words = sorted(visual_line.get("words", []), key=lambda w: w.get("x0", 0))
+            raw_tokens = []
             for word in words:
                 token = clean_text(word.get("text", ""))
-                if re.fullmatch(r"\(?-?\d[\d,]*(?:\.\d+)?\)?", token):
-                    value_words.append((float(word["x0"] + word["x1"]) / 2, token))
+                if re.fullmatch(r"\\(?-?\\d[\\d,]*(?:\\.\\d+)?\\)?", token):
+                    raw_tokens.append((float(word["x0"] + word["x1"]) / 2, token))
+            # PDF text layout sometimes splits a thousands-group across adjacent words.
+            value_words = []
+            index = 0
+            while index < len(raw_tokens):
+                x_center, token = raw_tokens[index]
+                if (index + 1 < len(raw_tokens)
+                        and re.fullmatch(r"\\d{1,3}", token)
+                        and re.fullmatch(r"\\d{3}(?:\\.\\d+)?", raw_tokens[index + 1][1])):
+                    next_center, next_token = raw_tokens[index + 1]
+                    value_words.append(((x_center + next_center) / 2, token + next_token))
+                    index += 2
+                else:
+                    value_words.append((x_center, token))
+                    index += 1
             if not value_words:
-                value_words = [(None, token) for token in re.findall(r"\(?-?\d[\d,]*(?:\.\d+)?\)?", line_text)]
+                continue
             for x_center, token in value_words:
-                if x_center is not None and period_anchors:
+                if page_is_cashflow and cashflow_period:
+                    period = cashflow_period
+                elif x_center is not None and period_anchors:
                     nearest = min(period_anchors, key=lambda anchor: abs(anchor[0] - x_center))
                     period = nearest[1]
                 else:
                     period = reporting_period if len(value_words) == 1 else None
                 if period:
-                    add(metric, token, page_no, line_text, "Medium" if period_anchors else "Low",
+                    add(metric, token, page_no, "Layout row: " + line_text,
+                        "Medium" if period_anchors else "Low",
                         period, page_unit, page_currency)
-                    existing_metric_pages.add((metric, page_no))
 
     return facts
 
@@ -867,6 +894,11 @@ def company_financial_model(facts):
             row["PAT Margin (derived)"] = None
             row["EBITDA Margin (derived)"] = None
         borrowings = row.get("Borrowings")
+        current_borrowings = row.get("Current Borrowings")
+        noncurrent_borrowings = row.get("Non-current Borrowings")
+        if borrowings is None and (current_borrowings is not None or noncurrent_borrowings is not None):
+            borrowings = (current_borrowings or 0) + (noncurrent_borrowings or 0)
+            row["Borrowings (derived)"] = borrowings
         cash = row.get("Cash & Cash Equivalents")
         row["Net Debt (derived)"] = (borrowings - cash) if borrowings is not None and cash is not None else None
         model[period] = row
