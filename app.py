@@ -566,9 +566,11 @@ def extract_financial_facts(page_results, tables, reporting_period):
             ("EBITDA", ["ebitda"]),
             ("Finance Costs", ["finance costs"]),
             ("Total Assets", ["total assets"]),
+            ("Current Assets", ["current assets"]),
             ("Total Equity", ["total equity"]),
             ("Total Liabilities", ["total liabilities"]),
-            ("Borrowings", ["borrowings"]),
+            ("Current Liabilities", ["current liabilities"]),
+            ("Borrowings", ["borrowings", "total debt"]),
             ("Cash & Cash Equivalents", ["cash cash equivalents", "cash equivalents"]),
             ("Capital Expenditure", ["payments for purchase of property plant and equipment"]),
         ]
@@ -1120,7 +1122,14 @@ else:
         else:
             facts["created_at"] = facts["document_created_at"].fillna(facts["created_at"])
             model, periods = company_financial_model(facts)
-            latest_period = periods[0] if periods else None
+            # Ignore a period that contains only unresolved extraction candidates.
+            latest_period = next(
+                (period for period in periods if any(
+                    model.get(period, {}).get(metric) is not None
+                    for metric in ("Revenue", "Profit After Tax", "Profit Before Tax", "EBITDA")
+                )),
+                periods[0] if periods else None
+            )
             latest = model.get(latest_period, {}) if latest_period else {}
             prior_period = comparable_period(latest_period, periods) if latest_period else None
             prior = model.get(prior_period, {}) if prior_period else {}
