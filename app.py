@@ -722,7 +722,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
                 r"Dec(?:ember)?)\s+\d{1,2},?\s+20\d{2}|"
                 r"\d{1,2}\s+(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
                 r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|"
-                r"Dec(?:ember)?)[,\s]+20\d{2})\b", re.I
+                r"Dec(?:ember)?)[,\s]+20\d{2}|\d{1,2}[./-]\d{1,2}[./-]20\d{2})\b", re.I
             )
             for date_match in date_pattern.finditer(joined):
                 matched_words = [w for start, end, w in spans
