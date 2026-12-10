@@ -494,7 +494,7 @@ def period_candidates(filename, metadata, pages):
     # filename, which may be stale or incorrectly named (e.g. Q2FY26 vs Sep-2026).
     sources = [
         # Recognise compact identity tokens such as Q2FY27 in filenames.
-        ("Filename", Path(filename).stem, 180),
+        ("Filename", Path(filename).stem, 300),
         ("PDF metadata", " ".join(str(metadata.get(k) or "") for k in ["title", "subject", "keywords"]), 20),
         ("Document text", "\n".join(p["text"] for p in pages[:3]), 10),
     ]
