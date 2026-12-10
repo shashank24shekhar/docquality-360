@@ -1587,7 +1587,7 @@ else:
                 selected_metric = st.selectbox("Financial metric", trend_options)
                 # Use a consistent quarter-by-quarter axis. Cumulative H1/FY
                 # values are not comparable with single-quarter values.
-                quarterly_axis = ["Q2 FY26", "Q3 FY26", "Q4 FY26", "Q1 FY27"]
+                quarterly_axis = ["Q2 FY26", "Q3 FY26", "Q4 FY26", "Q1 FY27", "Q2 FY27"]
                 chart_rows = [
                     {"Period": period, "Value": model.get(period, {}).get(selected_metric) if model.get(period, {}).get(selected_metric) is not None else model.get(period, {}).get("EBITDA (derived)") if selected_metric == "EBITDA" else None}
                     for period in quarterly_axis
