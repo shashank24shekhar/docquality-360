@@ -14,6 +14,14 @@ import plotly.express as px
 import streamlit as st
 
 from period_utils import period_from_header as indian_period_from_header
+from financial_document_engine import (
+    classify_scope as engine_classify_scope,
+    classify_statement as engine_classify_statement,
+    detect_business_segment,
+    detect_business_segments,
+    detect_currency_unit,
+    scale_to_millions,
+)
 
 try:
     import pdfplumber
@@ -43,24 +51,57 @@ UPLOADS.mkdir(parents=True, exist_ok=True)
 
 METRICS = {
     "Revenue": ["revenue from operations", "total revenue", "revenue", "turnover", "sales"],
+    "Other Operating Revenue": ["other operating revenues", "other operating revenue"],
+    "Total Income": ["total income"],
+    "Other Income": ["other income"],
+    "Cost of Materials Consumed": ["cost of materials consumed", "materials consumed"],
+    "Purchases of Stock-in-Trade": ["purchases of stock in trade", "purchase of stock in trade"],
+    "Changes in Inventories": ["changes in inventories", "change in inventories"],
+    "Employee Benefits Expense": ["employee benefits expense", "employee benefit expense"],
+    "Other Expenses": ["other expenses", "other expense"],
+    "Total Expenses": ["total expenses", "total expenditure"],
     "EBITDA": ["ebitda", "operating earnings"],
     "EBITDA Margin": ["ebitda margin"],
+    "Profit Before Tax": ["profit before tax", "profit/(loss) before tax", "profit / (loss) before tax"],
     "Profit After Tax": ["profit after tax", "net profit after tax", "profit for the period", "profit for the year"],
-    "PAT Margin": ["pat margin", "net profit margin"],
-    "EPS": ["earnings per share", "basic eps", "diluted eps"],
+    "Exceptional Items": ["exceptional items", "exceptional item"],
+    "Tax Expense": ["tax expense", "income tax expense"],
+    "Finance Costs": ["finance costs", "finance cost"],
+    "Depreciation & Amortisation": ["depreciation and amortisation", "depreciation amortisation", "depreciation amortisation and impairment"],
+    "EPS": ["earnings per share", "basic eps", "diluted eps", "earnings per equity share"],
     "Gross Margin": ["gross margin", "gross profit margin"],
+    "Gross Profit": ["gross profit"],
+    "PAT Margin": ["pat margin", "net profit margin"],
     "Net Debt": ["net debt", "net borrowings"],
+    "Total Assets": ["total assets"],
+    "Non-current Assets": ["non current assets", "non-current assets"],
+    "Current Assets": ["current assets"],
+    "Inventories": ["inventories", "inventory"],
+    "Trade Receivables": ["trade receivables", "sundry debtors"],
+    "Cash & Cash Equivalents": ["cash and cash equivalents", "cash equivalents"],
+    "Total Equity": ["total equity", "total shareholders equity"],
+    "Share Capital": ["share capital", "paid up equity share capital"],
+    "Reserves": ["reserves and surplus", "other equity"],
+    "Total Liabilities": ["total liabilities"],
+    "Current Liabilities": ["current liabilities"],
+    "Non-current Liabilities": ["non current liabilities", "non-current liabilities"],
+    "Trade Payables": ["trade payables", "sundry creditors"],
+    "Borrowings": ["borrowings", "total debt"],
+    "Current Borrowings": ["current borrowings"],
+    "Non-current Borrowings": ["non current borrowings", "noncurrent borrowings"],
     "Operating Cash Flow": ["cash flow from operating activities", "cash generated from operations", "operating cash flow"],
-    "Capital Expenditure": ["capital expenditure", "capex"],
+    "Investing Cash Flow": ["cash flow from investing activities", "net cash used in investing activities"],
+    "Financing Cash Flow": ["cash flow from financing activities", "net cash from financing activities"],
+    "Capital Expenditure": ["capital expenditure", "capex", "payments for purchase of property plant and equipment"],
     "R&D Expenditure": ["research and development expenditure", "r&d expenditure", "research spend"],
 }
-
 COMPANY_HINTS = {
     "Sun Pharma": ["sun pharma", "sun pharmaceutical", "sun pharmaceutical industries"],
     "Divi's Laboratories": ["divi's laboratories", "divis laboratories", "divi's labs", "divis labs"],
     "Laurus Labs": ["laurus labs", "laurus laboratories"],
     "Syngene International": ["syngene international", "syngene"],
     "Sai Life Sciences": ["sai life sciences", "sai life"],
+    "Solara Active Pharma Sciences Limited": ["solara active pharma sciences", "solara"],
 }
 
 DOC_TYPES = [
@@ -131,6 +172,7 @@ def init_db():
                 review_status TEXT DEFAULT 'Pending review',
                 statement_scope TEXT DEFAULT 'Unknown',
                 statement_type TEXT DEFAULT 'Other',
+                business_segment TEXT DEFAULT 'Unknown',
                 created_at TEXT,
                 FOREIGN KEY(document_id) REFERENCES documents(id)
             )
@@ -152,6 +194,7 @@ def init_db():
         for column, column_type in {
             "statement_scope": "TEXT DEFAULT 'Unknown'",
             "statement_type": "TEXT DEFAULT 'Other'",
+            "business_segment": "TEXT DEFAULT 'Unknown'",
         }.items():
             if column not in fact_columns:
                 conn.execute(f"ALTER TABLE financial_facts ADD COLUMN {column} {column_type}")
@@ -204,6 +247,24 @@ def init_db():
             ("Current Borrowings", "Balance Sheet", "Current borrowings.", ["current borrowings"]),
             ("Non-current Borrowings", "Balance Sheet", "Non-current borrowings.", ["non current borrowings", "noncurrent borrowings"]),
             ("Cash & Cash Equivalents", "Balance Sheet", "Cash and cash equivalents.", ["cash and cash equivalents", "cash equivalents"]),
+            ("Cost of Materials Consumed", "Income Statement", "Raw materials consumed.", ["cost of materials consumed"]),
+            ("Purchases of Stock-in-Trade", "Income Statement", "Purchases of stock-in-trade.", ["purchases of stock in trade"]),
+            ("Changes in Inventories", "Income Statement", "Change in inventory recognised in expenses.", ["changes in inventories"]),
+            ("Employee Benefits Expense", "Income Statement", "Employee benefit expense.", ["employee benefits expense"]),
+            ("Other Expenses", "Income Statement", "Other operating and administrative expenses.", ["other expenses"]),
+            ("Total Expenses", "Income Statement", "Total expenses.", ["total expenses"]),
+            ("Exceptional Items", "Income Statement", "Exceptional gains or losses.", ["exceptional items"]),
+            ("Tax Expense", "Income Statement", "Income tax expense or credit.", ["tax expense"]),
+            ("Gross Profit", "Income Statement", "Gross profit amount, distinct from gross margin percentage.", ["gross profit"]),
+            ("Inventories", "Balance Sheet", "Inventory assets.", ["inventories", "inventory"]),
+            ("Trade Receivables", "Balance Sheet", "Trade receivables.", ["trade receivables"]),
+            ("Trade Payables", "Balance Sheet", "Trade payables.", ["trade payables"]),
+            ("Share Capital", "Balance Sheet", "Paid-up share capital.", ["share capital"]),
+            ("Reserves", "Balance Sheet", "Reserves and other equity.", ["reserves and surplus", "other equity"]),
+            ("Non-current Assets", "Balance Sheet", "Non-current assets.", ["non current assets"]),
+            ("Non-current Liabilities", "Balance Sheet", "Non-current liabilities.", ["non current liabilities"]),
+            ("Investing Cash Flow", "Cash Flow", "Net cash from investing activities.", ["cash flow from investing activities"]),
+            ("Financing Cash Flow", "Cash Flow", "Net cash from financing activities.", ["cash flow from financing activities"]),
             ("Operating Cash Flow", "Cash Flow", "Net cash generated from operating activities.", ["operating cash flow", "cash flow from operating activities", "net cash generated from operating activities"]),
             ("Cash Generated from Operations", "Cash Flow", "Cash generated from operations before working capital/tax distinctions.", ["cash generated from operations"]),
             ("Capital Expenditure", "Cash Flow", "Capital expenditure / purchase of property, plant and equipment.", ["capital expenditure", "capex", "payments for purchase of property plant and equipment"]),
@@ -224,7 +285,7 @@ def init_db():
         # Canonicalize period labels and enforce one fact per document/metric/period.
         conn.execute("DROP INDEX IF EXISTS uq_fact_document_metric_period")
         fact_rows = conn.execute(
-            "SELECT id, document_id, metric, reporting_period, confidence, statement_scope, statement_type FROM financial_facts ORDER BY id"
+            "SELECT id, document_id, metric, reporting_period, confidence, statement_scope, statement_type, business_segment FROM financial_facts ORDER BY id"
         ).fetchall()
         def _period_key(value):
             label = re.sub(r"\s+", " ", str(value or "").strip().upper())
@@ -250,7 +311,7 @@ def init_db():
         for row in fact_rows:
             canonical = _period_key(row["reporting_period"])
             conn.execute("UPDATE financial_facts SET reporting_period=? WHERE id=?", (canonical, row["id"]))
-            grouped.setdefault((row["document_id"], row["metric"], canonical, row["statement_scope"] or "Unknown", row["statement_type"] or "Other"), []).append(row)
+            grouped.setdefault((row["document_id"], row["metric"], canonical, row["statement_scope"] or "Unknown", row["statement_type"] or "Other", row["business_segment"] or "Unknown"), []).append(row)
         rank = {"HIGH": 3, "MEDIUM": 2, "LOW": 1}
         for duplicates in grouped.values():
             if len(duplicates) > 1:
@@ -272,7 +333,7 @@ def init_db():
         conn.execute("DROP INDEX IF EXISTS uq_fact_document_metric_period")
         conn.execute("""
             CREATE UNIQUE INDEX IF NOT EXISTS uq_fact_document_metric_period_scope_statement
-            ON financial_facts(document_id, metric, reporting_period, statement_scope, statement_type)
+            ON financial_facts(document_id, metric, reporting_period, statement_scope, statement_type, business_segment)
         """)
 
 
@@ -490,8 +551,11 @@ def period_candidates(filename, metadata, pages):
     # A statement heading on the opening pages is more authoritative than a
     # filename, which may be stale or incorrectly named (e.g. Q2FY26 vs Sep-2026).
     sources = [
-        ("Filename", Path(filename).stem, 15),
-        ("PDF metadata", " ".join(str(metadata.get(k) or "") for k in ["title", "subject", "keywords"]), 20),
+        # Explicit filename period is authoritative; the first page and table
+        # headers are the next-best evidence, followed by metadata/body references.
+        ("Filename", Path(filename).stem, 10000),
+        ("First page / table header", (pages[0].get("text") or "") if pages else "", 500),
+        ("PDF metadata", " ".join(str(metadata.get(k) or "") for k in ["title", "subject", "keywords"]), 100),
         ("Document text", "\n".join(p["text"] for p in pages[:3]), 10),
     ]
     found = []
@@ -518,12 +582,12 @@ def period_candidates(filename, metadata, pages):
                     found.append({
                         "period": detected,
                         "source": "Opening statement heading",
-                        "weight": 250,
+                        "weight": 500,
                         "evidence": clean_text(line),
                     })
     patterns = [
         (r"\bFY\s*(20\d{2})\s*[-/]?\s*Q\s*([1-4])\b", "fyq"),
-        (r"\bQ\s*([1-4])\s*[-/]?\s*FY\s*(20\d{2})\b", "qfy"),
+        (r"\bQ\s*([1-4])\s*[-/]?\s*FY\s*(\d{2,4})\b", "qfy"),
         (r"\bFY\s*(20\d{2})\s*[-/]\s*(\d{2,4})\b", "fy_range"),
         (r"\bFY\s*(20\d{2})\b", "fy"),
         (r"\bFY\s*(\d{2})\s*[-/]?\s*Q\s*([1-4])\b", "short_fyq"),
@@ -543,7 +607,7 @@ def period_candidates(filename, metadata, pages):
                 if kind == "fyq":
                     label = f"FY{g[0][-2:]} Q{g[1]}"
                 elif kind == "qfy":
-                    label = f"FY{g[1][-2:]} Q{g[0]}"
+                    label = f"Q{g[0]} FY{str(int(g[1]) % 100).zfill(2)}"
                 elif kind == "short_fyq":
                     label = f"FY{g[0]} Q{g[1]}"
                 elif kind == "fy":
@@ -618,43 +682,24 @@ def extract_financial_facts(page_results, tables, reporting_period):
         # Use date + duration semantics; filename/document period is only fallback.
         return indian_period_from_header(header, fallback)
 
-    def classify_statement_context(context):
-        text = normalized(context)
-        # A PDF page may contain a standalone table followed by notes that
-        # mention consolidated results (or vice versa). The first statement
-        # heading on the page is the local context for the table.
-        standalone_pos = text.find("standalone")
-        consolidated_pos = text.find("consolidated")
-        if standalone_pos >= 0 and (consolidated_pos < 0 or standalone_pos < consolidated_pos):
-            scope = "Standalone"
-        elif consolidated_pos >= 0:
-            scope = "Consolidated"
-        else:
-            scope = "Unknown"
-        if "cash flow" in text:
-            statement = "Cash Flow"
-        elif "balance sheet" in text or "assets and liabilities" in text or "assets liabilities" in text:
-            statement = "Balance Sheet"
-        elif "profit and loss" in text or "statement of profit" in text or "statement of income" in text:
-            statement = "Income Statement"
-        else:
-            statement = "Other"
-        return scope, statement
+    def classify_statement_context(context, metric=None):
+        return engine_classify_scope(context), engine_classify_statement(context, metric)
 
     def add(metric, value, page, evidence, confidence, period, unit=None, currency=None,
-            statement_scope="Unknown", statement_type="Other"):
+            statement_scope="Unknown", statement_type="Other", business_segment="Unknown"):
         raw = clean_text(value)
         numeric = parse_number(raw)
         if numeric is None:
             return
         ev = clean_text(evidence)
-        inferred_currency = currency or ("INR" if re.search(r"\b(rs\.?|inr|₹)\b", ev, re.I) else None)
-        inferred_unit = unit or ("Crores" if re.search(r"\b(rs\.?\s*in\s*crores?|in\s*crores?)\b", ev, re.I) else None)
+        detected_currency, detected_unit = detect_currency_unit(ev)
+        inferred_currency = currency or detected_currency
+        inferred_unit = unit or detected_unit
         canonical_period = canonical_reporting_period(period or reporting_period)
-        key = (metric, canonical_period, statement_scope, statement_type)
+        key = (metric, canonical_period, statement_scope, statement_type, business_segment)
         if key in seen:
             existing = next((item for item in facts
-                             if (item["metric"], item["period"], item.get("statement_scope", "Unknown"), item.get("statement_type", "Other")) == key), None)
+                             if (item["metric"], item["period"], item.get("statement_scope", "Unknown"), item.get("statement_type", "Other"), item.get("business_segment", "Unknown")) == key), None)
             if existing and abs(existing["numeric_value"] - numeric) > 0.000001:
                 # Coordinate-aware row reconstruction is more reliable than a
                 # flattened table when column headers span multiple rows.
@@ -680,6 +725,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
             "period": canonical_period, "page": page,
             "evidence": ev[:600], "confidence": confidence,
             "statement_scope": statement_scope, "statement_type": statement_type,
+            "business_segment": business_segment,
             "review_status": "Pending review",
         })
 
@@ -706,6 +752,9 @@ def extract_financial_facts(page_results, tables, reporting_period):
                          "net profit loss after taxes", "profit for the period",
                          "profit for the year")):
             return "Profit After Tax"
+        # EPS is often printed as a short standalone row label in investor presentations.
+        if n.startswith(("eps ", "eps(", "eps (")) or n == "eps":
+            return "EPS"
         # Specific labels must win before broad aliases.
         rules = [
             ("Revenue", ["revenue from operations", "total revenue", "revenue"]),
@@ -761,18 +810,10 @@ def extract_financial_facts(page_results, tables, reporting_period):
             [clean_text(table.get("page_context", ""))] +
             [clean_text(cell) for row in rows[:5] for cell in row if cell]
         )
-        unit_match = re.search(
-            r"(?:rs\.?|inr|₹)\s*(?:in\s*)?(crores?|lakhs?|millions?|billions?)|\bin\s+(crores?|lakhs?|millions?|billions?)",
-            unit_context, re.I
-        )
-        unit_token = next((g for g in unit_match.groups() if g), "") if unit_match else ""
-        unit_names = {
-            "crore": "Crores", "crores": "Crores", "lakh": "Lakhs", "lakhs": "Lakhs",
-            "million": "Millions", "millions": "Millions", "billion": "Billions", "billions": "Billions",
-        }
-        table_unit = unit_names.get(unit_token.lower()) if unit_token else None
-        table_currency = "INR" if table_unit or re.search(r"\b(inr|rupees|rs\.?)\b|₹", unit_context, re.I) else None
+        table_currency, table_unit = detect_currency_unit(unit_context)
         table_scope, table_statement = classify_statement_context(unit_context)
+        table_segments = detect_business_segments(unit_context)
+        table_segment = table_segments[0] if len(table_segments) == 1 else "Unknown"
 
         expanded_rows = []
         for original_row in rows:
@@ -813,7 +854,12 @@ def extract_financial_facts(page_results, tables, reporting_period):
                 evidence = f"{label} | {cell} | Column: {header} | Table unit: {table_unit or 'not detected'}"
                 row_unit = "INR/share" if metric == "EPS" else table_unit
                 row_currency = "INR" if metric == "EPS" else table_currency
-                add(metric, cell, page, evidence, "High", period, row_unit, row_currency, table_scope, table_statement)
+                effective_statement = classify_statement_context(unit_context, metric)[1]
+                column_segment = detect_business_segment(header)
+                if column_segment == "Unknown":
+                    column_segment = table_segment
+                add(metric, cell, page, evidence, "High", period, row_unit, row_currency,
+                    table_scope, effective_statement, column_segment)
 
     # Coordinate-based line fallback for tables that pdfplumber collapses into a single cell.
     # Use PyMuPDF word coordinates to group text into visual rows and retain x-position order.
@@ -824,17 +870,10 @@ def extract_financial_facts(page_results, tables, reporting_period):
         if not lines:
             lines = [clean_text(x) for x in page_data["text"].splitlines()]
         page_context = " ".join([page_data.get("text", "")] + lines[:15])
-        page_unit_match = re.search(
-            r"(?:rs\.?|inr|₹)\s*(?:in\s*)?(crores?|lakhs?|millions?|billions?)|\bin\s+(crores?|lakhs?|millions?|billions?)",
-            page_context, re.I
-        )
-        unit_token = next((g for g in page_unit_match.groups() if g), "") if page_unit_match else ""
-        page_unit = {
-            "crore": "Crores", "crores": "Crores", "lakh": "Lakhs", "lakhs": "Lakhs",
-            "million": "Millions", "millions": "Millions", "billion": "Billions", "billions": "Billions",
-        }.get(unit_token.lower()) if unit_token else None
-        page_currency = "INR" if page_unit or re.search(r"\b(inr|rupees|rs\.?)\b|₹", page_context, re.I) else None
+        page_currency, page_unit = detect_currency_unit(page_context)
         page_scope, page_statement = classify_statement_context(page_context)
+        page_intro = normalized("\n".join((page_data.get("text") or "").splitlines()[:24]))
+        page_segment = detect_business_segment(page_intro)
         page_is_cashflow = "cash flow from operating activities" in page_context.lower()
         existing_metric_periods = {(f["metric"], f["period"]) for f in facts if f["page"] == page_no}
 
@@ -939,7 +978,7 @@ def extract_financial_facts(page_results, tables, reporting_period):
                 r"^(?:i|ii|iii|iv|v|vi|vii|viii|ix|x|xi|xii|xiii|xiv|xv|xvi|xvii|xviii|xix|xx)\s+",
                 "", normalized(line_text)
             )
-            if not re.match(r"^(?:revenue|total revenue|total income|profit|loss|net profit|basic eps|diluted eps|earnings per (?:equity )?share|finance costs|depreciation|total assets|current assets|total equity|total liabilities|current liabilities|borrowings|cash and cash equivalents|net cash|cash generated)", layout_label):
+            if not re.match(r"^(?:revenue|total revenue|total income|gross margin|gross margins|ebitda|ebitda margin|ebitda margins|profit|loss|net profit|basic eps|diluted eps|earnings per (?:equity )?share|finance costs|depreciation|total assets|current assets|total equity|total liabilities|current liabilities|borrowings|cash and cash equivalents|net cash|cash generated)", layout_label):
                 continue
             raw_tokens = []
             for word in words:
@@ -971,6 +1010,20 @@ def extract_financial_facts(page_results, tables, reporting_period):
             # the document's confirmed quarter.
             six_column_periods = None
             period_match = re.fullmatch(r"Q([1-4])\s+FY(\d{2})", str(reporting_period or "").strip(), re.I)
+            # Common Indian earnings-presentation layout: Q current, Q previous,
+            # QoQ %, prior-year Q, YoY %, current H1, prior-year H1, YoY %.
+            # Percentage-change columns are not financial-period facts.
+            if period_match and not page_is_cashflow and len(value_words) in (5, 8):
+                quarter_num, fy_num = int(period_match.group(1)), int(period_match.group(2))
+                q_prev = f"Q{quarter_num - 1} FY{fy_num:02d}" if quarter_num > 1 else f"Q{quarter_num} FY{(fy_num - 1) % 100:02d}"
+                q_prior = f"Q{quarter_num} FY{(fy_num - 1) % 100:02d}"
+                h1_current = f"H1 FY{fy_num:02d}"
+                h1_prior = f"H1 FY{(fy_num - 1) % 100:02d}"
+                periods_five = [reporting_period, q_prev, q_prior, h1_current, h1_prior]
+                if len(value_words) == 5:
+                    six_column_periods = periods_five
+                else:
+                    six_column_periods = [reporting_period, q_prev, None, q_prior, None, h1_current, h1_prior, None]
             if len(value_words) == 6 and period_match and not page_is_cashflow:
                 quarter_num, fy_num = int(period_match.group(1)), int(period_match.group(2))
                 prior_fy = f"FY{(fy_num - 1) % 100:02d}"
@@ -987,6 +1040,8 @@ def extract_financial_facts(page_results, tables, reporting_period):
             for value_index, (x_center, token) in enumerate(value_words):
                 if six_column_periods:
                     period = six_column_periods[value_index]
+                    if period is None:
+                        continue
                 elif x_center is not None and period_anchors:
                     nearest = min(period_anchors, key=lambda anchor: abs(anchor[0] - x_center))
                     period = nearest[1]
@@ -997,20 +1052,29 @@ def extract_financial_facts(page_results, tables, reporting_period):
                     row_currency = "INR" if metric == "EPS" else page_currency
                     add(metric, token, page_no, "Layout row: " + line_text,
                         "Medium" if period_anchors else "Low",
-                        period, row_unit, row_currency, page_scope, page_statement)
+                        period, row_unit, row_currency, page_scope, page_statement, page_segment)
 
     return facts
 
 
 def extraction_score(company, period, pages, text, tables, facts):
+    """Measure core-metric coverage, not merely whether one fact was found."""
+    expected = {"Revenue", "EBITDA", "Profit After Tax", "EPS", "Gross Margin"}
+    found = {str(f.get("metric") or "") for f in facts}
+    matched = expected & found
     parts = {
-        "Company identified": 30 if company else 0,
-        "Reporting period identified": 30 if period else 0,
-        "Readable content": 20 if len(text.strip()) >= 500 else (10 if text.strip() else 0),
+        "Company identified": 15 if company else 0,
+        "Reporting period identified": 15 if period else 0,
+        "Readable content": 15 if len(text.strip()) >= 500 else (5 if text.strip() else 0),
         "Layout / tables captured": 10 if tables else 0,
-        "Financial candidates found": 10 if facts else 0,
+        "Core metric coverage": round(45 * len(matched) / len(expected)),
     }
-    return min(100, sum(parts.values())), parts
+    return min(100, sum(parts.values())), {
+        **parts, "Expected core metrics": len(expected),
+        "Core metrics found": len(matched),
+        "Core coverage percent": round(100 * len(matched) / len(expected)),
+        "Missing core metrics": sorted(expected - found),
+    }
 
 
 def save_document(upload, analysis, company, fiscal_year, quarter, reporting_period, doc_type):
@@ -1041,17 +1105,18 @@ def save_document(upload, analysis, company, fiscal_year, quarter, reporting_per
         doc_id = cur.lastrowid
         for fact in analysis["facts"]:
             conn.execute("""
-                INSERT INTO financial_facts (
+                INSERT OR IGNORE INTO financial_facts (
                     document_id, company, metric, reported_value, numeric_value,
                     unit, currency, reporting_period, page_number, evidence,
-                    confidence, review_status, statement_scope, statement_type, created_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    confidence, review_status, statement_scope, statement_type, business_segment, created_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """, (
                 doc_id, company, fact["metric"], fact["reported_value"],
                 fact["numeric_value"], fact["unit"], fact["currency"],
                 fact.get("period") or reporting_period, fact["page"], fact["evidence"],
                 fact["confidence"], fact.get("review_status", "Pending review"),
                 fact.get("statement_scope", "Unknown"), fact.get("statement_type", "Other"),
+                fact.get("business_segment", "Unknown"),
                 datetime.now().isoformat(timespec="seconds")
             ))
         return int(doc_id), False
@@ -1084,19 +1149,10 @@ def normalize_financial_value(value, unit, metric):
         return float(value), unit or "per share", None
     if any(token in label for token in ["share", "units", "number"]):
         return float(value), unit, None
-    if any(token in label for token in ["crore", "crores"]):
-        factor = 1.0
-    elif any(token in label for token in ["lakh", "lakhs"]):
-        factor = 0.01
-    elif "billion" in label:
-        factor = 1000.0
-    elif "million" in label:
-        factor = 1.0
-    elif "thousand" in label:
-        factor = 0.001
-    else:
+    normalized_value = scale_to_millions(float(value), unit)
+    if normalized_value is None:
         return None, "Millions", "Monetary scale not explicit; needs validation"
-    return float(value) * factor, "Millions", None
+    return normalized_value, "Millions", None
 
 
 def build_enrichment_summary(company, processed, issues):
@@ -1395,12 +1451,12 @@ st.title("📊 DocQuality 360")
 st.caption("Document intelligence for reliable company financial information.")
 
 # Apply navigation requests before the sidebar widget is instantiated.
-if "pending_workspace" in st.session_state:
-    st.session_state["workspace"] = st.session_state.pop("pending_workspace")
+if "pending_workspace_v2" in st.session_state:
+    st.session_state["workspace_v2"] = st.session_state.pop("pending_workspace_v2")
 
 module = st.sidebar.radio(
-    "Workspace", ["Home", "Upload & Extract", "Company Snapshot", "Enrich & Update", "Validate"],
-    key="workspace", index=0
+    "Workspace", ["Upload & Extract", "Company Snapshot", "Enrich & Update", "Validate", "Home"],
+    key="workspace_v2", index=0
 )
 st.sidebar.divider()
 st.sidebar.caption("Upload → Identify → Confirm → Extract → Snapshot")
@@ -1410,7 +1466,7 @@ if module != "Home":
     _nav_spacer, _home_action = st.columns([8, 1])
     with _home_action:
         if st.button("⌂ Home", key="global_home_button", use_container_width=True):
-            st.session_state["pending_workspace"] = "Home"
+            st.session_state["pending_workspace_v2"] = "Home"
             st.rerun()
 
 if module == "Upload & Extract":
@@ -1431,9 +1487,13 @@ if module == "Upload & Extract":
         st.caption("Start over with a fresh PDF selection. Previously committed documents are not deleted.")
 
     uploads = st.file_uploader(
-        "Upload financial PDF documents", type=["pdf"], accept_multiple_files=True,
+        "Upload one financial PDF at a time", type=["pdf"], accept_multiple_files=False,
         key=f"financial_pdf_upload_{st.session_state['upload_widget_version']}"
     )
+    uploads = [uploads] if uploads else []
+    upload_notice = st.session_state.pop("upload_commit_notice", None)
+    if upload_notice:
+        st.success(upload_notice + " You can now select the next PDF.")
 
     # A Streamlit file_uploader change does not automatically invalidate arbitrary
     # session_state. Without this guard, the previous scan preview can remain visible
@@ -1449,8 +1509,27 @@ if module == "Upload & Extract":
         st.session_state.pop("scan_results", None)
         st.session_state["upload_signature"] = upload_signature
 
+    # Check the exact file hash as soon as a file is selected, before scanning.
+    duplicate_record = None
     if uploads:
-        if st.button("Scan documents", type="primary", use_container_width=True):
+        selected_hash = hashlib.sha256(uploads[0].getvalue()).hexdigest()
+        with db() as conn:
+            duplicate_record = conn.execute(
+                "SELECT id, filename, company, reporting_period FROM documents WHERE source_hash=?",
+                (selected_hash,)
+            ).fetchone()
+        if duplicate_record:
+            st.error(
+                f"Duplicate PDF: already stored as document #{duplicate_record['id']} "
+                f"({duplicate_record['company']} · {duplicate_record['reporting_period']}). "
+                "Remove this file or use Reprocess on the existing document."
+            )
+            st.session_state.pop("scan_results", None)
+        else:
+            st.success("New PDF — no exact duplicate found in the repository.")
+
+    if uploads:
+        if st.button("Scan documents", type="primary", use_container_width=True, disabled=duplicate_record is not None):
             st.session_state["scan_results"] = []
             progress = st.progress(0)
             for index, upload in enumerate(uploads):
@@ -1503,9 +1582,24 @@ if module == "Upload & Extract":
                     key=f"company_{item['scan_key']}", help="Edit the detected company or enter a new company name."
                 )
                 period_options = [x["period"] for x in item["period_candidates"]]
+                filename_periods = [
+                    candidate for candidate in item["period_candidates"]
+                    if "Filename" in candidate.get("sources", [])
+                ]
+                body_periods = [
+                    candidate for candidate in item["period_candidates"]
+                    if any(source in candidate.get("sources", []) for source in ["Opening statement heading", "Document text"])
+                ]
+                filename_period = filename_periods[0]["period"] if filename_periods else None
+                body_period = body_periods[0]["period"] if body_periods else None
+                if filename_period and body_period and filename_period != body_period:
+                    st.warning(
+                        f"Reporting-period conflict: filename indicates **{filename_period}**, "
+                        f"while PDF content suggests **{body_period}**. Verify the results heading before committing."
+                    )
                 period_value = right.text_input(
                     "Reporting period — confirm carefully", value=item["suggested_period"],
-                    key=f"period_{item['scan_key']}", help="Examples: FY26 Q3, FY 2026, FY27 Q1."
+                    key=f"period_{item['scan_key']}", help="Examples: Q2FY27, Q2 FY27, FY27 Q2."
                 )
                 fiscal_year = ""
                 quarter = ""
@@ -1553,11 +1647,34 @@ if module == "Upload & Extract":
                         item["upload"], item, item["company_confirmed"],
                         fiscal_year, quarter, clean_text(period_value), doc_type
                     )
+                    with db() as conn:
+                        saved_fact_count = conn.execute(
+                            "SELECT COUNT(*) FROM financial_facts WHERE document_id=?",
+                            (doc_id,)
+                        ).fetchone()[0]
                     if duplicate:
-                        st.warning(f"Already uploaded: document record #{doc_id}. No duplicate was created.")
+                        st.warning(
+                            f"Duplicate detected: existing document #{doc_id}. "
+                            f"It already contains {saved_fact_count:,} extracted financial records; "
+                            "no new document or facts were created."
+                        )
                     else:
-                        st.success(f"Document committed as record #{doc_id}. Stage 1 complete.")
+                        st.success(
+                            f"Upload successful — document #{doc_id} committed. "
+                            f"{saved_fact_count:,} financial records saved."
+                        )
                     item["committed"] = True
+                    # Preserve the actual result and record count across the uploader reset.
+                    st.session_state["upload_commit_notice"] = (
+                        f"Duplicate PDF — existing document #{doc_id}; "
+                        f"{saved_fact_count:,} financial records already stored."
+                        if duplicate else
+                        f"Successfully committed document #{doc_id}: "
+                        f"{saved_fact_count:,} financial records processed and saved."
+                    )
+                    st.session_state["upload_widget_version"] += 1
+                    st.session_state.pop("scan_results", None)
+                    st.session_state.pop("upload_signature", None)
                     st.rerun()
 
                 if item.get("committed"):
@@ -1590,7 +1707,7 @@ elif module == "Home":
     if docs.empty:
         st.info("No companies yet. Upload and extract the first financial document to get started.")
         if st.button("Go to Upload & Extract", type="primary"):
-            st.session_state["pending_workspace"] = "Upload & Extract"
+            st.session_state["pending_workspace_v2"] = "Upload & Extract"
             st.rerun()
     else:
         summary_rows = []
@@ -1613,14 +1730,14 @@ elif module == "Home":
         c1, c2, c3 = st.columns(3)
         if c1.button("View Company Snapshot", use_container_width=True):
             st.session_state["snapshot_company"] = chosen_company
-            st.session_state["pending_workspace"] = "Company Snapshot"
+            st.session_state["pending_workspace_v2"] = "Company Snapshot"
             st.rerun()
         if c2.button("Enrich & Update", use_container_width=True):
             st.session_state["enrich_company"] = chosen_company
-            st.session_state["pending_workspace"] = "Enrich & Update"
+            st.session_state["pending_workspace_v2"] = "Enrich & Update"
             st.rerun()
         if c3.button("Upload document", use_container_width=True):
-            st.session_state["pending_workspace"] = "Upload & Extract"
+            st.session_state["pending_workspace_v2"] = "Upload & Extract"
             st.rerun()
 
     with st.expander("Document management · delete or reset test data"):
@@ -1864,7 +1981,7 @@ elif module == "Validate":
             """SELECT d.company, d.filename, d.reporting_period AS document_period,
                       f.id AS fact_id, f.metric AS extracted_metric, f.reported_value,
                       f.numeric_value AS extracted_numeric_value, f.unit, f.currency,
-                      f.reporting_period, f.statement_scope, f.statement_type,
+                      f.reporting_period, f.statement_scope, f.statement_type, f.business_segment,
                       f.page_number, f.evidence, f.confidence,
                       e.canonical_metric, e.normalized_value, e.normalized_unit,
                       e.source_currency, e.inr_value, e.mapping_status,
@@ -1887,8 +2004,13 @@ elif module == "Validate":
         review["validation_flags"] = review["validation_flags"].apply(display_validation_flags)
         company_filter = st.selectbox("Company", ["All companies"] + sorted(review["company"].dropna().unique().tolist()))
         visible = review if company_filter == "All companies" else review[review["company"] == company_filter]
-        st.metric("Facts requiring validation", int(visible["validation_flags"].str.contains("Needs validation|Not enriched|Unmapped|FX rate|scale not explicit|currency not identified", case=False, regex=True).sum()))
-        columns = ["company", "filename", "document_period", "extracted_metric", "canonical_metric",
+        review_needed = (
+            visible["validation_flags"].str.contains("Needs validation|Not enriched|Unmapped|FX rate|scale not explicit|currency not identified", case=False, regex=True)
+            | visible["confidence"].fillna("Low").str.lower().eq("low")
+            | visible["review_status"].fillna("").str.lower().eq("needs review")
+        )
+        st.metric("Facts requiring validation", int(review_needed.sum()))
+        columns = ["company", "filename", "document_period", "business_segment", "extracted_metric", "canonical_metric",
                    "reported_value", "unit", "currency", "normalized_value", "normalized_unit",
                    "inr_value", "mapping_status", "validation_flags", "confidence", "page_number"]
         st.dataframe(visible[columns], use_container_width=True, hide_index=True)
@@ -1943,10 +2065,30 @@ else:
             st.info("No financial facts have been extracted for this company yet.")
         else:
             facts["created_at"] = facts["document_created_at"].fillna(facts["created_at"])
-            # Scope is resolved internally when duplicate candidates exist;
-            # users navigate the snapshot by reporting period instead.
-
-            model, periods = company_financial_model(facts)
+            # Never combine figures across business segments. Default to Overall
+            # when identified; otherwise show one segment or unclassified facts only.
+            segment_labels = facts.get("business_segment", pd.Series("Unknown", index=facts.index)).fillna("Unknown")
+            segment_values = sorted(segment_labels.unique().tolist())
+            segment_order = ["Overall", "Base Business", "Ibuprofen", "Unknown"]
+            available_segments = [name for name in segment_order if name in segment_values]
+            available_segments += [name for name in segment_values if name not in segment_order]
+            default_segment = "Overall" if "Overall" in available_segments else (available_segments[0] if available_segments else "Unknown")
+            selected_segment = st.selectbox(
+                "Business segment", available_segments,
+                index=available_segments.index(default_segment),
+                format_func=lambda value: "Unclassified / not identified" if value == "Unknown" else value
+            )
+            known_segments = [name for name in segment_values if name != "Unknown"]
+            facts = facts[segment_labels == selected_segment].copy()
+            if selected_segment == "Unknown" and known_segments:
+                st.warning("Business segment is not identified for these facts. Because this document contains explicitly classified segments, the unclassified facts are kept separate and excluded from segment scorecards to avoid mixing.")
+                model, periods = {}, []
+            else:
+                if selected_segment == "Unknown":
+                    st.info("No business segments were explicitly identified. Showing available company-level facts as provisional; verify the source statement scope before relying on derived ratios.")
+                else:
+                    st.caption(f"Figures below are restricted to the **{selected_segment}** segment. Ratios use only values from this segment and reporting period.")
+                model, periods = company_financial_model(facts)
             # Default to the latest quarter with usable headline data, but let
             # analysts inspect any extracted reporting period, including H1/FY.
             quarter_periods = [p for p in periods if re.match(r"^Q[1-4] FY\d{2}$", p)]
@@ -2233,11 +2375,12 @@ else:
                 detail["Period order"] = detail["reporting_period"].apply(period_sort_key)
                 detail = detail.sort_values(["Period order", "metric"], ascending=[False, True])
                 detail_columns = ["metric", "reported_value", "unit", "currency", "reporting_period",
-                                   "confidence", "review_status", "filename"]
+                                   "business_segment", "statement_scope", "confidence", "review_status", "filename"]
                 detail_columns = [col for col in detail_columns if col in detail.columns]
                 show = detail[detail_columns].rename(columns={
                     "metric": "Metric", "reported_value": "Reported value", "unit": "Unit",
                     "currency": "Currency", "reporting_period": "Period",
+                    "business_segment": "Business segment", "statement_scope": "Statement scope",
                     "confidence": "Confidence", "review_status": "Review status",
                     "filename": "Source document"
                 })
